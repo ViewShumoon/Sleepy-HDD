@@ -1,0 +1,50 @@
+[package]
+name = "sleepy-hdd"
+version = "0.1.0"
+edition = "2024"
+description = "手动控制内置机械硬盘休眠/离线的 Windows 工具"
+build = "build.rs"
+
+[lib]
+name = "sleepy_hdd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SleepyHDD"
+path = "src/main.rs"
+
+[features]
+default = []
+admin-manifest = []
+
+[dependencies]
+slint = { version = "1.19.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "software-renderer-systemfonts",
+    "accessibility",
+    "compat-1-2",
+    "system-tray",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+winrt-toast-reborn = "0.3.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+embed-manifest = "1.5.1"
+
+[dev-dependencies]
+i-slint-backend-testing = "1.19.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

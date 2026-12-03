@@ -1,0 +1,58 @@
+import { VerticalBox, Button } from "std-widgets.slint";
+
+export component MainWindow inherits Window {
+    title: "Sleepy HDD";
+    preferred-width: 800px;
+    preferred-height: 600px;
+
+    in-out property <string> status-text: "就绪";
+    in-out property <int> managed-disk-count: 0;
+    callback refresh-requested();
+
+    VerticalBox {
+        padding: 24px;
+        spacing: 12px;
+
+        Text {
+            text: "Sleepy HDD";
+            font-size: 20px;
+            font-weight: 600;
+        }
+
+        Text {
+            text: root.status-text;
+        }
+
+        Button {
+            text: "刷新磁盘列表";
+            clicked => {
+                root.refresh-requested();
+            }
+        }
+    }
+}
+
+export component AppTray inherits SystemTrayIcon {
+    tooltip: "Sleepy HDD";
+
+    callback show-window();
+    callback quit-requested();
+
+    Menu {
+        MenuItem {
+            title: "打开主窗口";
+            activated => {
+                root.show-window();
+            }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "退出";
+            activated => {
+                root.quit-requested();
+            }
+        }
+    }
+}
