@@ -1,10 +1,25 @@
+pub mod autostart;
 pub mod byte_format;
 pub mod devices;
 pub mod inventory;
+pub mod lifecycle;
+pub mod notifications;
+pub mod scheduler;
 pub mod state_machine;
 pub mod store;
+pub mod tray;
 
+pub use autostart::{AutoStartRegistrar, AutoStartService};
 pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+pub use lifecycle::DiskLifecycle;
+pub use scheduler::{
+    Clock, DiskScheduler, LocalDateTime, ScheduleCalculator, ScheduleTimer, StdScheduleTimer,
+    SystemClock,
+};
+pub use notifications::{
+    NotificationMessage, NotificationMessages, NotificationSeverity,
+};
+pub use tray::{TrayDiskEntry, TrayIconVariant, TrayMenuItemModel, TrayMenuBuilder};
 pub use inventory::{DiskInventory, ManagedDisk, ManagedVolume, RestrictedReason};
 pub use state_machine::{
     DiskActionMapping, DiskOperationOutcome, DiskOperationResult, DiskState, DiskStateMachine,
