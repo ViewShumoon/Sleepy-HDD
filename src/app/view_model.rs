@@ -9,6 +9,7 @@ use slint::{ModelRc, VecModel};
 
 use crate::core::byte_format::{format_bytes, format_usage};
 use crate::core::inventory::{ManagedDisk, ManagedVolume, RestrictedReason};
+use crate::core::notifications::NotificationMessages;
 use crate::core::state_machine::{DiskActionMapping, DiskOperationResult, DiskState};
 use crate::core::store::{DefaultAction, DiskSchedule, DayOfWeekMask, ScheduleTime};
 use crate::core::tray::{TrayDiskEntry, TrayIconVariant, TrayMenuBuilder};
@@ -88,14 +89,10 @@ pub fn volume_rows(volumes: &[ManagedVolume]) -> Vec<VolumeRow> {
         .collect()
 }
 
-/// 卡片红字错误行：`"{message} 占用进程：a、b"`（无占用进程时省略后半段）。
+/// 卡片红字错误行（评审 N3）：真源在 `core::notifications::NotificationMessages::failure_line`
+/// ——`"{message} 占用进程：a、b"`（无占用进程时省略后半段）。
 pub fn format_error_line(result: &DiskOperationResult) -> String {
-    let message = result.message.as_deref().unwrap_or("未知错误。");
-    if result.occupying_processes.is_empty() {
-        message.to_string()
-    } else {
-        format!("{message} 占用进程：{}", result.occupying_processes.join("、"))
-    }
+    NotificationMessages::failure_line(result)
 }
 
 /// 磁盘页卡片列表（每盘一张）：型号/容量/卷/徽章/单动作按钮/忙态/错误行。

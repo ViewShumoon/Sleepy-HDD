@@ -166,20 +166,11 @@ pub struct AppDependencies {
     pub app_version: String,
 }
 
-/// 界面绑定的运行期状态。
-#[derive(Default)]
+/// 界面绑定的运行期状态（评审 N4：`apply_to_ui` 的无锁副本即它的克隆——
+/// 两结构字段曾完全相同，只保留一个类型；克隆后把 refreshing 折叠进
+/// global_busy，绝不在持锁状态下写 Slint 属性）。
+#[derive(Default, Clone)]
 struct RuntimeState {
-    snapshot: Vec<ManagedDisk>,
-    default_action: DefaultAction,
-    auto_start: bool,
-    global_busy: bool,
-    refreshing: bool,
-    busy_disks: HashSet<u32>,
-    errors: HashMap<u32, String>,
-}
-
-/// `apply_to_ui` 用的无锁状态副本。
-struct StateSnapshot {
     snapshot: Vec<ManagedDisk>,
     default_action: DefaultAction,
     auto_start: bool,
@@ -669,15 +660,9 @@ impl AppController {
         let state = {
             let state = self.state();
             // 先取副本，绝不在持锁状态下写 Slint 属性（属性变更会同步回调控制器）。
-            StateSnapshot {
-                snapshot: state.snapshot.clone(),
-                default_action: state.default_action,
-                auto_start: state.auto_start,
-                global_busy: state.global_busy || state.refreshing,
-                refreshing: state.refreshing,
-                busy_disks: state.busy_disks.clone(),
-                errors: state.errors.clone(),
-            }
+            let mut state = state.clone();
+            state.global_busy |= state.refreshing;
+            state
         };
         let states: HashMap<String, DiskState> = state
             .snapshot

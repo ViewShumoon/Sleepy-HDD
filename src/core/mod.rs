@@ -29,36 +29,9 @@ pub use store::{
     ScheduleTargetState, ScheduleTime, SettingsStore, StateStore, default_data_dir,
 };
 
-/// 平台能力边界 trait（DESIGN.md §3：`ui/app -> core -> win32` 通过 trait 抽象解耦）。
-pub trait PlatformProbe {
-    fn current_process_id(&self) -> u32;
-    fn toast_aumid(&self) -> &'static str;
-}
-
-/// 生成启动状态摘要文案。
-pub fn startup_status_summary(settings: &AppSettings, probe: &dyn PlatformProbe) -> String {
-    format!(
-        "就绪（默认动作: {:?}, PID: {}, Toast: {}）",
-        settings.default_action,
-        probe.current_process_id(),
-        probe.toast_aumid()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeProbe;
-    impl PlatformProbe for FakeProbe {
-        fn current_process_id(&self) -> u32 {
-            42
-        }
-
-        fn toast_aumid(&self) -> &'static str {
-            "SleepyHdd"
-        }
-    }
 
     #[test]
     fn default_settings_uses_sleep_as_default_action() {
@@ -84,12 +57,5 @@ mod tests {
             AppSettings::parse_or_default("{not valid json"),
             AppSettings::default()
         );
-    }
-
-    #[test]
-    fn startup_summary_uses_injected_platform_probe() {
-        let summary = startup_status_summary(&AppSettings::default(), &FakeProbe);
-        assert!(summary.contains("PID: 42"));
-        assert!(summary.contains("Toast: SleepyHdd"));
     }
 }
