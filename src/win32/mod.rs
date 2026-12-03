@@ -6,6 +6,7 @@ pub mod disk_attributes;
 pub mod restart_manager;
 pub mod single_instance;
 pub mod storage_query;
+pub mod timezone;
 pub mod toast;
 pub mod volume_ops;
 
