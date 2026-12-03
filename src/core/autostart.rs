@@ -102,6 +102,8 @@ impl<SS: SettingsStore, R: AutoStartRegistrar> AutoStartService<SS, R> {
         false
     }
 }
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::store::{AppSettings, DefaultAction, SettingsStore};
@@ -119,8 +121,10 @@ mod tests {
 
     #[test]
     fn set_enabled_on_registers_current_exe_path_and_persists_preserving_other_fields() {
-        let mut base = AppSettings::default();
-        base.default_action = DefaultAction::Offline;
+        let base = AppSettings {
+            default_action: DefaultAction::Offline,
+            ..AppSettings::default()
+        };
         let settings = FakeSettings::new(base);
         let registrar = FakeRegistrar::default();
         let service = AutoStartService::new(&settings, &registrar, EXE);
@@ -135,8 +139,10 @@ mod tests {
 
     #[test]
     fn set_enabled_off_unregisters_and_persists() {
-        let mut base = AppSettings::default();
-        base.auto_start_enabled = true;
+        let base = AppSettings {
+            auto_start_enabled: true,
+            ..AppSettings::default()
+        };
         let settings = FakeSettings::new(base);
         let registrar = FakeRegistrar::default();
         let service = AutoStartService::new(&settings, &registrar, EXE);
@@ -164,8 +170,10 @@ mod tests {
 
     #[test]
     fn set_enabled_unregister_failure_returns_false_and_keeps_state_on() {
-        let mut base = AppSettings::default();
-        base.auto_start_enabled = true;
+        let base = AppSettings {
+            auto_start_enabled: true,
+            ..AppSettings::default()
+        };
         let settings = FakeSettings::new(base);
         let registrar = FakeRegistrar {
             fail_unregister: true,
@@ -182,8 +190,10 @@ mod tests {
     #[test]
     fn reconcile_enabled_re_registers_current_exe_path_and_stays_on() {
         // 应用被移动后：以当前 exe 路径重注册即自愈。
-        let mut base = AppSettings::default();
-        base.auto_start_enabled = true;
+        let base = AppSettings {
+            auto_start_enabled: true,
+            ..AppSettings::default()
+        };
         let settings = FakeSettings::new(base);
         let registrar = FakeRegistrar::default();
         let service = AutoStartService::new(&settings, &registrar, EXE);
@@ -200,8 +210,10 @@ mod tests {
 
     #[test]
     fn reconcile_enabled_register_failure_flips_switch_off_and_persists() {
-        let mut base = AppSettings::default();
-        base.auto_start_enabled = true;
+        let base = AppSettings {
+            auto_start_enabled: true,
+            ..AppSettings::default()
+        };
         let settings = FakeSettings::new(base);
         let registrar = FakeRegistrar {
             fail_register: true,

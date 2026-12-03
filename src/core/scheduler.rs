@@ -341,6 +341,8 @@ impl Drop for StdScheduleTimer {
 /// 到期判定回看窗口（秒）：容忍定时器回调相对计划时刻的轻微迟到（线程调度抖动）。
 const MISS_LOOKBACK_SECONDS: i64 = 60;
 
+type NotifySubscriber = Arc<dyn Fn(NotificationMessage) + Send + Sync>;
+
 /// 进程内定时调度器（DESIGN.md 2.6）：只维护"最近一次触发"的单个定时器，
 /// 到期后顺序执行全部到点策略——按序列号定位磁盘，复用 `DiskStateMachine`
 /// 与手动完全相同的转换流程；磁盘消失/受限/锁定失败均跳过本次并通知、不重试，
@@ -351,7 +353,7 @@ pub struct DiskScheduler<D: DiskDeviceOps, S: StateStore> {
     settings: Arc<dyn SettingsStore>,
     clock: Arc<dyn Clock>,
     timer: Arc<dyn ScheduleTimer>,
-    subscribers: Mutex<Vec<Arc<dyn Fn(NotificationMessage) + Send + Sync>>>,
+    subscribers: Mutex<Vec<NotifySubscriber>>,
     disposed: AtomicBool,
 }
 
@@ -400,10 +402,10 @@ impl<D: DiskDeviceOps + 'static, S: StateStore + 'static> DiskScheduler<D, S> {
         let now = self.clock.now();
         let mut earliest: Option<LocalDateTime> = None;
         for schedule in &self.settings.load().schedules {
-            if let Some(candidate) = ScheduleCalculator::next_occurrence(schedule, &now) {
-                if earliest.is_none_or(|current| candidate < current) {
-                    earliest = Some(candidate);
-                }
+            if let Some(candidate) = ScheduleCalculator::next_occurrence(schedule, &now)
+                && earliest.is_none_or(|current| candidate < current)
+            {
+                earliest = Some(candidate);
             }
         }
 
@@ -432,10 +434,10 @@ impl<D: DiskDeviceOps + 'static, S: StateStore + 'static> DiskScheduler<D, S> {
         let lookback = now.minus_seconds(MISS_LOOKBACK_SECONDS);
         for schedule in &self.settings.load().schedules {
             // 回看一个窗口：把"本应在刚刚到期"的策略判为到期。
-            if let Some(due) = ScheduleCalculator::next_occurrence(schedule, &lookback) {
-                if due <= now {
-                    self.fire(schedule);
-                }
+            if let Some(due) = ScheduleCalculator::next_occurrence(schedule, &lookback)
+                && due <= now
+            {
+                self.fire(schedule);
             }
         }
 
