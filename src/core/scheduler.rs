@@ -1,6 +1,9 @@
 //! 定时调度（DESIGN.md 2.6）：纯日期计算 + 可注入时钟/定时器缝隙 + 进程内调度编排。
 //! 无 Win32/chrono 依赖：本地日历运算用 std 整数实现（DST 无关的日粒度算术）。
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use crate::core::store::{DayOfWeekMask, DiskSchedule, ScheduleTime};
 
 /// 本地日期时间：距 1970-01-01 的整天数 + 当日内秒数，按字典序即时间序。
@@ -146,6 +149,190 @@ impl ScheduleCalculator {
     }
 }
 
+/// 可注入时钟缝隙：调度器以本地时间计算触发时刻，测试用固定时钟驱动。
+pub trait Clock: Send + Sync {
+    /// 当前本地时间。
+    fn now(&self) -> LocalDateTime;
+}
+
+impl<T: Clock + ?Sized> Clock for &T {
+    fn now(&self) -> LocalDateTime {
+        (**self).now()
+    }
+}
+
+impl<T: Clock + ?Sized> Clock for Arc<T> {
+    fn now(&self) -> LocalDateTime {
+        (**self).now()
+    }
+}
+
+/// 系统时钟（std）：本地时间 = UNIX 秒 + 固定时区偏移。
+/// Rust std 无时区数据库；本地偏移由应用层（Win32 `GetTimeZoneInformation`）注入，
+/// 目标环境中国大陆（UTC+8）无夏令时，固定偏移即可精确表达本地历。
+pub struct SystemClock {
+    local_offset_seconds: i64,
+}
+
+impl SystemClock {
+    pub const fn new(local_offset_seconds: i64) -> Self {
+        Self {
+            local_offset_seconds,
+        }
+    }
+
+    /// 纯换算：UNIX 秒 + 本地偏移 → 本地日期时间。
+    pub fn local_from_unix(unix_seconds: i64, local_offset_seconds: i64) -> LocalDateTime {
+        LocalDateTime::from_unix_seconds(unix_seconds + local_offset_seconds)
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> LocalDateTime {
+        let unix_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        Self::local_from_unix(unix_seconds, self.local_offset_seconds)
+    }
+}
+
+/// 一次性定时器缝隙：调度器只安排"最近一次触发"，到期回调在后台线程执行；
+/// 重复调用 `schedule_once` 覆盖先前未决的安排，`cancel` 取消未决安排。
+pub trait ScheduleTimer: Send + Sync {
+    /// 安排一次到期回调。
+    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>);
+
+    /// 取消未决的安排。
+    fn cancel(&self);
+}
+
+impl<T: ScheduleTimer + ?Sized> ScheduleTimer for &T {
+    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
+        (**self).schedule_once(delay, callback)
+    }
+    fn cancel(&self) {
+        (**self).cancel()
+    }
+}
+
+impl<T: ScheduleTimer + ?Sized> ScheduleTimer for Arc<T> {
+    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
+        (**self).schedule_once(delay, callback)
+    }
+    fn cancel(&self) {
+        (**self).cancel()
+    }
+}
+
+struct PendingWork {
+    due: Instant,
+    callback: Box<dyn FnOnce() + Send>,
+}
+
+#[derive(Default)]
+struct TimerState {
+    pending: Option<PendingWork>,
+    shutdown: bool,
+}
+
+/// std 线程 + Condvar 的一次性可取消定时器（DESIGN.md：替代 .NET `System.Threading.Timer`）。
+/// 回调在专用工作线程上执行；执行期间到达的新安排在下一次循环取出。
+pub struct StdScheduleTimer {
+    state: Arc<Mutex<TimerState>>,
+    wake: Arc<Condvar>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl StdScheduleTimer {
+    pub fn new() -> Self {
+        let state = Arc::new(Mutex::new(TimerState::default()));
+        let wake = Arc::new(Condvar::new());
+        let worker_state = Arc::clone(&state);
+        let worker_wake = Arc::clone(&wake);
+        let handle = std::thread::Builder::new()
+            .name("sleepy-hdd-schedule-timer".to_string())
+            .spawn(move || Self::worker_loop(&worker_state, &worker_wake))
+            .expect("spawn schedule timer worker");
+        Self {
+            state,
+            wake,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    fn worker_loop(state: &Mutex<TimerState>, wake: &Condvar) {
+        loop {
+            let callback = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if guard.shutdown {
+                        return;
+                    }
+                    let due = guard.pending.as_ref().map(|pending| pending.due);
+                    match due {
+                        None => {
+                            guard = wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        Some(due) => {
+                            let now = Instant::now();
+                            if now >= due {
+                                let taken = guard.pending.take().expect("pending just observed");
+                                break taken.callback;
+                            }
+                            guard = wake
+                                .wait_timeout(guard, due - now)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                        }
+                    }
+                }
+            };
+            // 锁外执行：回调内可安全再调用 schedule_once/cancel。
+            callback();
+        }
+    }
+}
+
+impl Default for StdScheduleTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScheduleTimer for StdScheduleTimer {
+    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(PendingWork {
+            due: Instant::now() + delay,
+            callback,
+        });
+        drop(guard);
+        self.wake.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = None;
+        drop(guard);
+        self.wake.notify_all();
+    }
+}
+
+impl Drop for StdScheduleTimer {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.pending = None;
+        }
+        self.wake.notify_all();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// 公历 → 距 1970-01-01 的整天数（Howard Hinnant 算法，proleptic Gregorian）。
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
@@ -203,6 +390,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::core::store::ScheduleTargetState;
 
     #[test]
@@ -393,5 +581,100 @@ mod tests {
             days,
             target: ScheduleTargetState::Sleep,
         }
+    }
+
+    #[test]
+    fn system_clock_applies_local_offset_to_unix_seconds() {
+        // UTC 1970-01-01 16:00 + 8h → 本地次日凌晨。
+        assert_eq!(
+            SystemClock::local_from_unix(16 * 3600, 8 * 3600).to_civil(),
+            (1970, 1, 2, 0, 0, 0)
+        );
+        assert_eq!(SystemClock::local_from_unix(0, 0).to_civil(), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(
+            SystemClock::local_from_unix(0, -60 * 60).to_civil(),
+            (1969, 12, 31, 23, 0, 0)
+        );
+    }
+
+    #[test]
+    fn system_clock_now_is_plausible_wall_time() {
+        let now = SystemClock::new(0).now();
+        let epoch_2020 = LocalDateTime::from_civil(2020, 1, 1, 0, 0, 0).unwrap();
+        assert!(epoch_2020.seconds_until(now).is_some());
+    }
+
+    #[test]
+    fn std_schedule_timer_fires_pending_callback_on_worker_thread() {
+        let timer = StdScheduleTimer::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        timer.schedule_once(
+            Duration::from_millis(20),
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+
+        assert!(wait_for(|| fired.load(Ordering::SeqCst), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn std_schedule_timer_cancel_prevents_pending_fire() {
+        let timer = StdScheduleTimer::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        timer.schedule_once(
+            Duration::from_millis(20),
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+        timer.cancel();
+
+        // 给足超时裕量：取消后回调绝不再触发。
+        assert!(!wait_for(|| fired.load(Ordering::SeqCst), Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn std_schedule_timer_reschedule_overrides_previous_pending() {
+        let timer = StdScheduleTimer::new();
+        let fired_first = Arc::new(AtomicBool::new(false));
+        let fired_second = Arc::new(AtomicBool::new(false));
+        let first_flag = Arc::clone(&fired_first);
+        let second_flag = Arc::clone(&fired_second);
+        timer.schedule_once(
+            Duration::from_millis(80),
+            Box::new(move || first_flag.store(true, Ordering::SeqCst)),
+        );
+        timer.schedule_once(
+            Duration::from_millis(20),
+            Box::new(move || second_flag.store(true, Ordering::SeqCst)),
+        );
+
+        assert!(wait_for(|| fired_second.load(Ordering::SeqCst), Duration::from_secs(5)));
+        // 第二次安排已取代第一次：更晚的旧安排不会再触发。
+        assert!(!wait_for(|| fired_first.load(Ordering::SeqCst), Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn std_schedule_timer_drop_stops_worker_promptly() {
+        let timer = StdScheduleTimer::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        timer.schedule_once(
+            Duration::from_secs(3600),
+            Box::new(move || flag.store(true, Ordering::SeqCst)),
+        );
+        drop(timer); // join 工作线程即返回，不至挂死。
+
+        assert!(!fired.load(Ordering::SeqCst));
+    }
+
+    fn wait_for(predicate: impl Fn() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
     }
 }
