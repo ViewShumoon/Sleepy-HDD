@@ -1,6 +1,7 @@
 pub mod byte_format;
 pub mod devices;
 pub mod inventory;
+pub mod lifecycle;
 pub mod notifications;
 pub mod state_machine;
 pub mod store;
