@@ -10,6 +10,7 @@ use crate::core::inventory::DiskInventory;
 use crate::core::notifications::{NotificationMessage, NotificationMessages};
 use crate::core::state_machine::{DiskActionMapping, DiskStateMachine};
 use crate::core::store::{DayOfWeekMask, DiskSchedule, ScheduleTime, SettingsStore, StateStore};
+use crate::core::delegate_blanket_impls;
 
 /// 本地日期时间：距 1970-01-01 的整天数 + 当日内秒数，按字典序即时间序。
 /// 仅承载日历算术（无时区换算、DST 无关），供定时策略纯函数与时钟实现复用。
@@ -160,15 +161,10 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> LocalDateTime;
 }
 
-impl<T: Clock + ?Sized> Clock for &T {
-    fn now(&self) -> LocalDateTime {
-        (**self).now()
-    }
-}
-
-impl<T: Clock + ?Sized> Clock for Arc<T> {
-    fn now(&self) -> LocalDateTime {
-        (**self).now()
+// 评审 N2：`&T` / `Arc<T>` 转发样板由宏统一生成。
+delegate_blanket_impls! {
+    Clock {
+        now() -> LocalDateTime;
     }
 }
 
@@ -222,21 +218,10 @@ pub trait ScheduleTimer: Send + Sync {
     fn cancel(&self);
 }
 
-impl<T: ScheduleTimer + ?Sized> ScheduleTimer for &T {
-    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
-        (**self).schedule_once(delay, callback)
-    }
-    fn cancel(&self) {
-        (**self).cancel()
-    }
-}
-
-impl<T: ScheduleTimer + ?Sized> ScheduleTimer for Arc<T> {
-    fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
-        (**self).schedule_once(delay, callback)
-    }
-    fn cancel(&self) {
-        (**self).cancel()
+delegate_blanket_impls! {
+    ScheduleTimer {
+        schedule_once(delay: Duration, callback: Box<dyn FnOnce() + Send>);
+        cancel();
     }
 }
 

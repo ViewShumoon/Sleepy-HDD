@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use crate::core::delegate_blanket_impls;
 
 /// 磁盘总线类型，取值镜像 Windows `STORAGE_BUS_TYPE`（0..=20）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,105 +140,25 @@ pub trait DiskDeviceOps: Send + Sync {
     fn clear_disk_offline(&self, disk_number: u32) -> bool;
 }
 
-impl<T: DiskDeviceOps + ?Sized> DiskDeviceOps for &T {
-    fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-        (**self).enumerate_disks()
-    }
-    fn get_seek_penalty(&self, disk_number: u32) -> Option<bool> {
-        (**self).get_seek_penalty(disk_number)
-    }
-    fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-        (**self).enumerate_volumes()
-    }
-    fn lock_volume(&self, volume_path: &str) -> bool {
-        (**self).lock_volume(volume_path)
-    }
-    fn dismount_volume(&self, volume_path: &str) -> bool {
-        (**self).dismount_volume(volume_path)
-    }
-    fn unlock_volume(&self, volume_path: &str) -> bool {
-        (**self).unlock_volume(volume_path)
-    }
-    fn pre_read_volume(&self, volume_path: &str) -> bool {
-        (**self).pre_read_volume(volume_path)
-    }
-    fn flush_write_cache(&self, disk_number: u32) -> bool {
-        (**self).flush_write_cache(disk_number)
-    }
-    fn standby_immediate(&self, disk_number: u32) -> bool {
-        (**self).standby_immediate(disk_number)
-    }
-    fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
-        (**self).get_occupying_processes(volume_path)
-    }
-    fn get_boot_system_drive_letters(&self) -> Vec<String> {
-        (**self).get_boot_system_drive_letters()
-    }
-    fn get_pagefile_paths(&self) -> Vec<String> {
-        (**self).get_pagefile_paths()
-    }
-    fn is_dynamic_or_spaces_member(&self, disk_number: u32) -> bool {
-        (**self).is_dynamic_or_spaces_member(disk_number)
-    }
-    fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
-        (**self).probe_ata_pass_through(disk_number)
-    }
-    fn set_disk_offline(&self, disk_number: u32) -> bool {
-        (**self).set_disk_offline(disk_number)
-    }
-    fn clear_disk_offline(&self, disk_number: u32) -> bool {
-        (**self).clear_disk_offline(disk_number)
-    }
-}
-
-impl<T: DiskDeviceOps + ?Sized> DiskDeviceOps for Arc<T> {
-    fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-        (**self).enumerate_disks()
-    }
-    fn get_seek_penalty(&self, disk_number: u32) -> Option<bool> {
-        (**self).get_seek_penalty(disk_number)
-    }
-    fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-        (**self).enumerate_volumes()
-    }
-    fn lock_volume(&self, volume_path: &str) -> bool {
-        (**self).lock_volume(volume_path)
-    }
-    fn dismount_volume(&self, volume_path: &str) -> bool {
-        (**self).dismount_volume(volume_path)
-    }
-    fn unlock_volume(&self, volume_path: &str) -> bool {
-        (**self).unlock_volume(volume_path)
-    }
-    fn pre_read_volume(&self, volume_path: &str) -> bool {
-        (**self).pre_read_volume(volume_path)
-    }
-    fn flush_write_cache(&self, disk_number: u32) -> bool {
-        (**self).flush_write_cache(disk_number)
-    }
-    fn standby_immediate(&self, disk_number: u32) -> bool {
-        (**self).standby_immediate(disk_number)
-    }
-    fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
-        (**self).get_occupying_processes(volume_path)
-    }
-    fn get_boot_system_drive_letters(&self) -> Vec<String> {
-        (**self).get_boot_system_drive_letters()
-    }
-    fn get_pagefile_paths(&self) -> Vec<String> {
-        (**self).get_pagefile_paths()
-    }
-    fn is_dynamic_or_spaces_member(&self, disk_number: u32) -> bool {
-        (**self).is_dynamic_or_spaces_member(disk_number)
-    }
-    fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
-        (**self).probe_ata_pass_through(disk_number)
-    }
-    fn set_disk_offline(&self, disk_number: u32) -> bool {
-        (**self).set_disk_offline(disk_number)
-    }
-    fn clear_disk_offline(&self, disk_number: u32) -> bool {
-        (**self).clear_disk_offline(disk_number)
+// 评审 N2：`&T` / `Arc<T>` 转发样板由宏统一生成。
+delegate_blanket_impls! {
+    DiskDeviceOps {
+        enumerate_disks() -> Vec<DiskDescriptor>;
+        get_seek_penalty(disk_number: u32) -> Option<bool>;
+        enumerate_volumes() -> Vec<VolumeDescriptor>;
+        lock_volume(volume_path: &str) -> bool;
+        dismount_volume(volume_path: &str) -> bool;
+        unlock_volume(volume_path: &str) -> bool;
+        pre_read_volume(volume_path: &str) -> bool;
+        flush_write_cache(disk_number: u32) -> bool;
+        standby_immediate(disk_number: u32) -> bool;
+        get_occupying_processes(volume_path: &str) -> Vec<String>;
+        get_boot_system_drive_letters() -> Vec<String>;
+        get_pagefile_paths() -> Vec<String>;
+        is_dynamic_or_spaces_member(disk_number: u32) -> bool;
+        probe_ata_pass_through(disk_number: u32) -> bool;
+        set_disk_offline(disk_number: u32) -> bool;
+        clear_disk_offline(disk_number: u32) -> bool;
     }
 }
 

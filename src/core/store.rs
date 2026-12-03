@@ -5,11 +5,12 @@ use std::io;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::DiskState;
+use crate::core::delegate_blanket_impls;
 
 /// 默认动作（GLOSSARY.md）：决定对在线磁盘执行的动作是“休眠”还是“离线”；默认值为“休眠”。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -399,51 +400,19 @@ pub trait StateStore: Send + Sync {
     fn load(&self) -> HashMap<String, DiskState>;
 }
 
-impl<T: SettingsStore + ?Sized> SettingsStore for &T {
-    fn load(&self) -> AppSettings {
-        (**self).load()
-    }
-
-    fn save(&self, settings: &AppSettings) -> io::Result<()> {
-        (**self).save(settings)
+// 评审 N2：`&T` / `Arc<T>` 转发样板由宏统一生成。
+delegate_blanket_impls! {
+    SettingsStore {
+        load() -> AppSettings;
+        save(settings: &AppSettings) -> io::Result<()>;
     }
 }
 
-impl<T: SettingsStore + ?Sized> SettingsStore for Arc<T> {
-    fn load(&self) -> AppSettings {
-        (**self).load()
-    }
-
-    fn save(&self, settings: &AppSettings) -> io::Result<()> {
-        (**self).save(settings)
-    }
-}
-
-impl<T: StateStore + ?Sized> StateStore for &T {
-    fn record(&self, serial_number: &str, state: DiskState) -> io::Result<()> {
-        (**self).record(serial_number, state)
-    }
-
-    fn forget(&self, serial_number: &str) -> io::Result<()> {
-        (**self).forget(serial_number)
-    }
-
-    fn load(&self) -> HashMap<String, DiskState> {
-        (**self).load()
-    }
-}
-
-impl<T: StateStore + ?Sized> StateStore for Arc<T> {
-    fn record(&self, serial_number: &str, state: DiskState) -> io::Result<()> {
-        (**self).record(serial_number, state)
-    }
-
-    fn forget(&self, serial_number: &str) -> io::Result<()> {
-        (**self).forget(serial_number)
-    }
-
-    fn load(&self) -> HashMap<String, DiskState> {
-        (**self).load()
+delegate_blanket_impls! {
+    StateStore {
+        record(serial_number: &str, state: DiskState) -> io::Result<()>;
+        forget(serial_number: &str) -> io::Result<()>;
+        load() -> HashMap<String, DiskState>;
     }
 }
 

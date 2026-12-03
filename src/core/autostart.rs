@@ -2,6 +2,7 @@
 //! 实际注册状态一致；任务注册细节由 Win32 层实现 `AutoStartRegistrar`。
 
 use crate::core::store::SettingsStore;
+use crate::core::delegate_blanket_impls;
 
 /// 开机自启注册缝隙：任务计划程序任务的注册/注销/查询，
 /// Core 定义 trait、`win32` 层实现（登录触发 + 最高权限）、测试注入替身。
@@ -16,27 +17,12 @@ pub trait AutoStartRegistrar: Send + Sync {
     fn is_registered(&self) -> Result<bool, String>;
 }
 
-impl<T: AutoStartRegistrar + ?Sized> AutoStartRegistrar for &T {
-    fn register(&self, exe_path: &str) -> Result<(), String> {
-        (**self).register(exe_path)
-    }
-    fn unregister(&self) -> Result<(), String> {
-        (**self).unregister()
-    }
-    fn is_registered(&self) -> Result<bool, String> {
-        (**self).is_registered()
-    }
-}
-
-impl<T: AutoStartRegistrar + ?Sized> AutoStartRegistrar for std::sync::Arc<T> {
-    fn register(&self, exe_path: &str) -> Result<(), String> {
-        (**self).register(exe_path)
-    }
-    fn unregister(&self) -> Result<(), String> {
-        (**self).unregister()
-    }
-    fn is_registered(&self) -> Result<bool, String> {
-        (**self).is_registered()
+// 评审 N2：`&T` / `Arc<T>` 转发样板由宏统一生成。
+delegate_blanket_impls! {
+    AutoStartRegistrar {
+        register(exe_path: &str) -> Result<(), String>;
+        unregister() -> Result<(), String>;
+        is_registered() -> Result<bool, String>;
     }
 }
 
