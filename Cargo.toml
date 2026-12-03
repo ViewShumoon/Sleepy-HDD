@@ -16,6 +16,8 @@ path = "src/main.rs"
 [features]
 default = []
 admin-manifest = []
+# 暴露 core 内共享测试替身（core::testing）给集成测试；release 构建不含。
+test-support = []
 
 [dependencies]
 slint = { version = "1.19.1", default-features = false, features = [
@@ -57,6 +59,9 @@ embed-manifest = "1.5.1"
 
 [dev-dependencies]
 i-slint-backend-testing = "1.19.1"
+# 自依赖技巧（评审 N5）：集成测试需要 core 的共享替身模块，经 test-support
+# feature 打开；dev-dependencies 不影响发布产物，普通 build/bench 仍不含该模块。
+sleepy-hdd = { path = ".", features = ["test-support"] }
 
 [profile.release]
 opt-level = "s"

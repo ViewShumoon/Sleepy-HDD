@@ -226,87 +226,10 @@ fn is_likely_ssd(model: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
     use super::*;
     use crate::core::devices::VolumeDescriptor;
-
-    #[derive(Default)]
-    struct FakeDiskDeviceOps {
-        disks: Vec<DiskDescriptor>,
-        penalties: HashMap<u32, Option<bool>>,
-        volumes: Vec<VolumeDescriptor>,
-        boot_system_drive_letters: Vec<String>,
-        pagefile_paths: Vec<String>,
-        dynamic_or_spaces_disks: HashSet<u32>,
-        ata_probes: HashMap<u32, bool>,
-    }
-
-    impl DiskDeviceOps for FakeDiskDeviceOps {
-        fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-            self.disks.clone()
-        }
-
-        fn get_seek_penalty(&self, disk_number: u32) -> Option<bool> {
-            self.penalties.get(&disk_number).copied().flatten()
-        }
-
-        fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-            self.volumes.clone()
-        }
-
-        fn lock_volume(&self, _volume_path: &str) -> bool {
-            true
-        }
-
-        fn dismount_volume(&self, _volume_path: &str) -> bool {
-            true
-        }
-
-        fn unlock_volume(&self, _volume_path: &str) -> bool {
-            true
-        }
-
-        fn pre_read_volume(&self, _volume_path: &str) -> bool {
-            true
-        }
-
-        fn flush_write_cache(&self, _disk_number: u32) -> bool {
-            true
-        }
-
-        fn standby_immediate(&self, _disk_number: u32) -> bool {
-            true
-        }
-
-        fn get_occupying_processes(&self, _volume_path: &str) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn get_boot_system_drive_letters(&self) -> Vec<String> {
-            self.boot_system_drive_letters.clone()
-        }
-
-        fn get_pagefile_paths(&self) -> Vec<String> {
-            self.pagefile_paths.clone()
-        }
-
-        fn is_dynamic_or_spaces_member(&self, disk_number: u32) -> bool {
-            self.dynamic_or_spaces_disks.contains(&disk_number)
-        }
-
-        fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
-            self.ata_probes.get(&disk_number).copied().unwrap_or(true)
-        }
-
-        fn set_disk_offline(&self, _disk_number: u32) -> bool {
-            true
-        }
-
-        fn clear_disk_offline(&self, _disk_number: u32) -> bool {
-            true
-        }
-    }
+    // 共享可配置替身（评审 N5），别名保持既有测试代码原样可用。
+    use crate::core::testing::FakeDiskOps as FakeDiskDeviceOps;
 
     fn descriptor(number: u32, model: &str) -> DiskDescriptor {
         DiskDescriptor {
@@ -320,15 +243,15 @@ mod tests {
 
     #[test]
     fn sata_hdd_with_seek_penalty_is_managed_with_descriptor_fields() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 1,
             bus_type: DiskBusType::Sata,
             model: "ST1000DM010-2EP102".to_string(),
             serial_number: "ZAVR1ABC".to_string(),
             size_bytes: 1_000_204_886_016,
         });
-        fake.penalties.insert(1, Some(true));
+        fake.penalties.lock().unwrap().insert(1, Some(true));
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
 
@@ -345,31 +268,31 @@ mod tests {
 
     #[test]
     fn usb_nvme_and_atapi_disks_are_not_managed() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 2,
             bus_type: DiskBusType::Usb,
             model: "External HDD".to_string(),
             serial_number: "USB123".to_string(),
             size_bytes: 2_000_398_934_016,
         });
-        fake.disks.push(DiskDescriptor {
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 3,
             bus_type: DiskBusType::Nvme,
             model: "Samsung SSD 990 PRO 2TB".to_string(),
             serial_number: "S6ZTNP2".to_string(),
             size_bytes: 2_000_398_934_016,
         });
-        fake.disks.push(DiskDescriptor {
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 7,
             bus_type: DiskBusType::Atapi,
             model: "HL-DT-ST DVD+RW".to_string(),
             serial_number: "ATAPI7".to_string(),
             size_bytes: 0,
         });
-        fake.penalties.insert(2, Some(true));
-        fake.penalties.insert(3, Some(true));
-        fake.penalties.insert(7, Some(true));
+        fake.penalties.lock().unwrap().insert(2, Some(true));
+        fake.penalties.lock().unwrap().insert(3, Some(true));
+        fake.penalties.lock().unwrap().insert(7, Some(true));
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         assert!(disks.is_empty());
@@ -377,15 +300,15 @@ mod tests {
 
     #[test]
     fn sata_ssd_without_seek_penalty_is_not_managed() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 0,
             bus_type: DiskBusType::Sata,
             model: "Samsung SSD 870 EVO 1TB".to_string(),
             serial_number: "S5X1NEO".to_string(),
             size_bytes: 1_000_204_886_016,
         });
-        fake.penalties.insert(0, Some(false));
+        fake.penalties.lock().unwrap().insert(0, Some(false));
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         assert!(disks.is_empty());
@@ -393,23 +316,23 @@ mod tests {
 
     #[test]
     fn unknown_seek_penalty_uses_ssd_model_heuristic() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 4,
             bus_type: DiskBusType::Ata,
             model: "ST1000DM010-2EP102".to_string(),
             serial_number: "W9W1ABCD".to_string(),
             size_bytes: 1_000_204_886_016,
         });
-        fake.disks.push(DiskDescriptor {
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 5,
             bus_type: DiskBusType::Sata,
             model: "Kingston SA400S37480G ssd".to_string(),
             serial_number: "50026B072345".to_string(),
             size_bytes: 480_103_981_056,
         });
-        fake.penalties.insert(4, None);
-        fake.penalties.insert(5, None);
+        fake.penalties.lock().unwrap().insert(4, None);
+        fake.penalties.lock().unwrap().insert(5, None);
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         assert_eq!(disks.len(), 1);
@@ -419,15 +342,15 @@ mod tests {
 
     #[test]
     fn scsi_disk_with_seek_penalty_is_managed() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 6,
             bus_type: DiskBusType::Scsi,
             model: "ST2000DM008".to_string(),
             serial_number: "SCSI6".to_string(),
             size_bytes: 2_000_398_934_016,
         });
-        fake.penalties.insert(6, Some(true));
+        fake.penalties.lock().unwrap().insert(6, Some(true));
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         assert_eq!(disks.len(), 1);
@@ -438,18 +361,18 @@ mod tests {
     fn volumes_are_mapped_to_owning_managed_disk_with_usage() {
         const TOTAL: u64 = 500_000_000_000;
         const FREE: u64 = 100_000_000_000;
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(descriptor(1, "ST1000DM010"));
-        fake.disks.push(DiskDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(descriptor(1, "ST1000DM010"));
+        fake.disks.lock().unwrap().push(DiskDescriptor {
             disk_number: 2,
             bus_type: DiskBusType::Nvme,
             model: "WD SN850X".to_string(),
             serial_number: "NVME2".to_string(),
             size_bytes: 2_000_398_934_016,
         });
-        fake.penalties.insert(1, Some(true));
-        fake.penalties.insert(2, Some(false));
-        fake.volumes.push(VolumeDescriptor {
+        fake.penalties.lock().unwrap().insert(1, Some(true));
+        fake.penalties.lock().unwrap().insert(2, Some(false));
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{hdd1-data}\".to_string(),
             disk_number: Some(1),
             drive_letter: Some("D".to_string()),
@@ -457,7 +380,7 @@ mod tests {
             total_bytes: Some(TOTAL),
             free_bytes: Some(FREE),
         });
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{hdd1-hidden}\".to_string(),
             disk_number: Some(1),
             drive_letter: None,
@@ -465,7 +388,7 @@ mod tests {
             total_bytes: Some(300_000_000_000),
             free_bytes: Some(290_000_000_000),
         });
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{nvme-system}\".to_string(),
             disk_number: Some(2),
             drive_letter: Some("C".to_string()),
@@ -496,13 +419,13 @@ mod tests {
 
     #[test]
     fn disks_are_sorted_by_disk_number() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(descriptor(3, "Disk3"));
-        fake.disks.push(descriptor(1, "Disk1"));
-        fake.disks.push(descriptor(2, "Disk2"));
-        fake.penalties.insert(1, Some(true));
-        fake.penalties.insert(2, Some(true));
-        fake.penalties.insert(3, Some(true));
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(descriptor(3, "Disk3"));
+        fake.disks.lock().unwrap().push(descriptor(1, "Disk1"));
+        fake.disks.lock().unwrap().push(descriptor(2, "Disk2"));
+        fake.penalties.lock().unwrap().insert(1, Some(true));
+        fake.penalties.lock().unwrap().insert(2, Some(true));
+        fake.penalties.lock().unwrap().insert(3, Some(true));
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         let numbers: Vec<u32> = disks.iter().map(|d| d.disk_number).collect();
@@ -511,14 +434,14 @@ mod tests {
 
     #[test]
     fn boot_and_pagefile_restricted_matching_is_case_insensitive() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(descriptor(0, "Disk0"));
-        fake.disks.push(descriptor(1, "Disk1"));
-        fake.disks.push(descriptor(2, "Disk2"));
-        fake.penalties.insert(0, Some(true));
-        fake.penalties.insert(1, Some(true));
-        fake.penalties.insert(2, Some(true));
-        fake.volumes.push(VolumeDescriptor {
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(descriptor(0, "Disk0"));
+        fake.disks.lock().unwrap().push(descriptor(1, "Disk1"));
+        fake.disks.lock().unwrap().push(descriptor(2, "Disk2"));
+        fake.penalties.lock().unwrap().insert(0, Some(true));
+        fake.penalties.lock().unwrap().insert(1, Some(true));
+        fake.penalties.lock().unwrap().insert(2, Some(true));
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{system}\".to_string(),
             disk_number: Some(0),
             drive_letter: Some("c".to_string()),
@@ -526,7 +449,7 @@ mod tests {
             total_bytes: Some(200_000_000_000),
             free_bytes: Some(100_000_000_000),
         });
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{data}\".to_string(),
             disk_number: Some(1),
             drive_letter: Some("d".to_string()),
@@ -534,7 +457,7 @@ mod tests {
             total_bytes: Some(500_000_000_000),
             free_bytes: Some(400_000_000_000),
         });
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{spare}\".to_string(),
             disk_number: Some(2),
             drive_letter: Some("E".to_string()),
@@ -542,9 +465,11 @@ mod tests {
             total_bytes: Some(500_000_000_000),
             free_bytes: Some(400_000_000_000),
         });
-        fake.boot_system_drive_letters.push("C".to_string());
-        fake.pagefile_paths.push(r"D:\pagefile.sys".to_string());
+        fake.boot_system_drive_letters.lock().unwrap().push("C".to_string());
+        fake.pagefile_paths.lock().unwrap().push(r"D:\pagefile.sys".to_string());
         fake.pagefile_paths
+            .lock()
+            .unwrap()
             .push(r"\Device\HarddiskVolume7\pagefile.sys".to_string());
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
@@ -562,15 +487,15 @@ mod tests {
 
     #[test]
     fn dynamic_and_ata_failures_are_classified_with_strict_priority() {
-        let mut fake = FakeDiskDeviceOps::default();
-        fake.disks.push(descriptor(0, "Disk0"));
-        fake.disks.push(descriptor(1, "Disk1"));
-        fake.disks.push(descriptor(2, "Disk2"));
-        fake.penalties.insert(0, Some(true));
-        fake.penalties.insert(1, Some(true));
-        fake.penalties.insert(2, Some(true));
+        let fake = FakeDiskDeviceOps::default();
+        fake.disks.lock().unwrap().push(descriptor(0, "Disk0"));
+        fake.disks.lock().unwrap().push(descriptor(1, "Disk1"));
+        fake.disks.lock().unwrap().push(descriptor(2, "Disk2"));
+        fake.penalties.lock().unwrap().insert(0, Some(true));
+        fake.penalties.lock().unwrap().insert(1, Some(true));
+        fake.penalties.lock().unwrap().insert(2, Some(true));
 
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{all}\".to_string(),
             disk_number: Some(0),
             drive_letter: Some("C".to_string()),
@@ -578,7 +503,7 @@ mod tests {
             total_bytes: Some(200_000_000_000),
             free_bytes: Some(100_000_000_000),
         });
-        fake.volumes.push(VolumeDescriptor {
+        fake.volumes.lock().unwrap().push(VolumeDescriptor {
             volume_path: r"\\?\Volume{data}\".to_string(),
             disk_number: Some(1),
             drive_letter: Some("D".to_string()),
@@ -586,13 +511,13 @@ mod tests {
             total_bytes: Some(500_000_000_000),
             free_bytes: Some(400_000_000_000),
         });
-        fake.boot_system_drive_letters.push("C".to_string());
-        fake.pagefile_paths.push(r"C:\pagefile.sys".to_string());
-        fake.pagefile_paths.push(r"D:\pagefile.sys".to_string());
-        fake.dynamic_or_spaces_disks.insert(0);
-        fake.dynamic_or_spaces_disks.insert(2);
-        fake.ata_probes.insert(0, false);
-        fake.ata_probes.insert(1, false);
+        fake.boot_system_drive_letters.lock().unwrap().push("C".to_string());
+        fake.pagefile_paths.lock().unwrap().push(r"C:\pagefile.sys".to_string());
+        fake.pagefile_paths.lock().unwrap().push(r"D:\pagefile.sys".to_string());
+        fake.dynamic_or_spaces_disks.lock().unwrap().insert(0);
+        fake.dynamic_or_spaces_disks.lock().unwrap().insert(2);
+        fake.ata_probes.lock().unwrap().insert(0, false);
+        fake.ata_probes.lock().unwrap().insert(1, false);
 
         let disks = DiskInventory::new(&fake).enumerate_managed_disks();
         assert_eq!(disks.len(), 3);

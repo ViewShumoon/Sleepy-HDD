@@ -23,11 +23,38 @@ pub enum NotificationSeverity {
 pub struct NotificationMessages;
 
 impl NotificationMessages {
+    /// 失败原因文案；无消息时回退"未知错误。"（评审 N3：唯一真源，卡片与通知共用）。
+    pub fn failure_text(result: &DiskOperationResult) -> &str {
+        result.message.as_deref().unwrap_or(UNKNOWN_FAILURE_TEXT)
+    }
+
+    /// 通知正文版失败详情：原因 + 换行 + `占用进程：a、b`（无占用者时省略后半段）。
+    pub fn failure_body(result: &DiskOperationResult) -> String {
+        Self::failure_detail(result, "\n")
+    }
+
+    /// 卡片红字单行版失败详情（DESIGN §4.1）：原因 + 空格 + `占用进程：a、b`。
+    pub fn failure_line(result: &DiskOperationResult) -> String {
+        Self::failure_detail(result, " ")
+    }
+
+    fn failure_detail(result: &DiskOperationResult, separator: &str) -> String {
+        if result.occupying_processes.is_empty() {
+            Self::failure_text(result).to_string()
+        } else {
+            format!(
+                "{text}{separator}{OCCUPANTS_PREFIX}{list}",
+                text = Self::failure_text(result),
+                list = result.occupying_processes.join("、"),
+            )
+        }
+    }
+
     /// 磁盘操作失败通知（警告）：正文含失败原因；锁定失败时附占用进程列表。
     pub fn operation_failed(model: &str, result: &DiskOperationResult) -> NotificationMessage {
         NotificationMessage {
             title: format!("磁盘操作失败 · {model}"),
-            body: format!("{}{}", failure_text(result), occupants_text(result)),
+            body: Self::failure_body(result),
             severity: NotificationSeverity::Warning,
         }
     }
@@ -54,25 +81,17 @@ impl NotificationMessages {
     pub fn schedule_lock_failed(model: &str, result: &DiskOperationResult) -> NotificationMessage {
         NotificationMessage {
             title: format!("定时任务已跳过 · {model}"),
-            body: format!("{}{}", failure_text(result), occupants_text(result)),
+            body: Self::failure_body(result),
             severity: NotificationSeverity::Warning,
         }
     }
 }
 
-/// 失败原因文案；无消息时回退"未知错误。"。
-fn failure_text(result: &DiskOperationResult) -> &str {
-    result.message.as_deref().unwrap_or("未知错误。")
-}
+/// 失败原因缺省文案（legacy-exploration.md §1.9 精确字符串，评审 N3 唯一真源）。
+const UNKNOWN_FAILURE_TEXT: &str = "未知错误。";
 
-/// 占用进程列表文本（顿号分隔）；无占用者时为空串。
-fn occupants_text(result: &DiskOperationResult) -> String {
-    if result.occupying_processes.is_empty() {
-        String::new()
-    } else {
-        format!("\n占用进程：{}", result.occupying_processes.join("、"))
-    }
-}
+/// 占用进程段落前缀（与卡片红字/通知正文同一真源）。
+const OCCUPANTS_PREFIX: &str = "占用进程：";
 
 #[cfg(test)]
 mod tests {
@@ -103,6 +122,33 @@ mod tests {
 
         assert_eq!(message.body, "停转命令失败，已回滚卷锁。");
         assert!(!message.body.contains("占用进程"));
+    }
+
+    #[test]
+    fn failure_body_and_failure_line_share_the_single_source_of_truth() {
+        // 评审 N3：卡片红字（单行/空格）与通知正文（多行/换行）只分隔符不同，
+        // "未知错误。"回退与"占用进程："顿号列表必须出自同一真源。
+        let result = DiskOperationResult::failure_with_occupants(
+            "卷 D: 正被其他程序占用，无法锁定。",
+            vec!["a.exe".to_string(), "b.exe".to_string()],
+        );
+        assert_eq!(
+            NotificationMessages::failure_body(&result),
+            "卷 D: 正被其他程序占用，无法锁定。\n占用进程：a.exe、b.exe"
+        );
+        assert_eq!(
+            NotificationMessages::failure_line(&result),
+            "卷 D: 正被其他程序占用，无法锁定。 占用进程：a.exe、b.exe"
+        );
+
+        let unknown = DiskOperationResult {
+            success: false,
+            message: None,
+            occupying_processes: Vec::new(),
+        };
+        assert_eq!(NotificationMessages::failure_text(&unknown), "未知错误。");
+        assert_eq!(NotificationMessages::failure_body(&unknown), "未知错误。");
+        assert_eq!(NotificationMessages::failure_line(&unknown), "未知错误。");
     }
 
     #[test]

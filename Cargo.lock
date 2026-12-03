@@ -3873,6 +3873,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sleepy-hdd",
  "slint",
  "slint-build",
  "windows-sys 0.61.2",

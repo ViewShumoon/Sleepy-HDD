@@ -189,8 +189,37 @@ impl<R: CommandRunner> TaskSchedulerAutoStartRegistrar<R> {
     }
 
     pub fn is_registered(&self) -> bool {
+        self.query_registered().unwrap_or(false)
+    }
+
+    /// 查询任务是否存在并透传执行错误（`AutoStartRegistrar::is_registered` 用）。
+    fn query_registered(&self) -> Result<bool, String> {
         let args = build_query_args(&self.task_name);
-        matches!(self.runner.run("schtasks.exe", &args), Ok(out) if out.exit_code == 0)
+        match self.runner.run("schtasks.exe", &args) {
+            Ok(output) => Ok(output.exit_code == 0),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// `core::AutoStartRegistrar` 直接落在本类型上（评审 N6，模式与
+/// `Win32DiskDeviceOps` 一致）：`register`/`unregister` 的固有方法已是
+/// `Result<(), String>` 契约；`is_registered` 从"吞错的 bool"升级为透传
+/// schtasks 执行错误（错误串含退出码/stderr/无法启动原因）。
+/// 全部经 `Self::` 显式指向固有方法，避免与 trait 方法相互递归。
+impl<R: CommandRunner> crate::core::autostart::AutoStartRegistrar
+    for TaskSchedulerAutoStartRegistrar<R>
+{
+    fn register(&self, exe_path: &str) -> Result<(), String> {
+        Self::register(self, exe_path)
+    }
+
+    fn unregister(&self) -> Result<(), String> {
+        Self::unregister(self)
+    }
+
+    fn is_registered(&self) -> Result<bool, String> {
+        Self::query_registered(self)
     }
 }
 
@@ -322,6 +351,37 @@ mod tests {
             calls[2].1,
             vec!["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"]
         );
+    }
+
+    #[test]
+    fn core_registrar_impl_forwards_inherents_and_surfaces_query_errors() {
+        use crate::core::autostart::AutoStartRegistrar;
+
+        // 成功路径：trait 对象调用完全等价于固有方法（register → query+delete）。
+        let runner =
+            FakeRunner::with_responses(vec![ok_exit(0, ""), ok_exit(0, ""), ok_exit(0, "")]);
+        let registrar = TaskSchedulerAutoStartRegistrar::with_runner(runner, AUTOSTART_TASK_NAME);
+        let via_trait: &dyn AutoStartRegistrar = &registrar;
+        via_trait
+            .register(r"C:\x.exe")
+            .expect("trait::register forwards to inherent");
+        via_trait
+            .unregister()
+            .expect("trait::unregister forwards to inherent");
+        assert_eq!(registrar.runner.calls().len(), 3);
+
+        // 查询执行失败：trait 视角必须返回 Err 并保留原因（固有 bool 视角维持吞错语义）。
+        let runner2 = FakeRunner::with_responses(vec![
+            Err("无法启动 schtasks.exe：拒绝访问。".to_string()),
+            Err("无法启动 schtasks.exe：拒绝访问。".to_string()),
+        ]);
+        let registrar2 = TaskSchedulerAutoStartRegistrar::with_runner(runner2, AUTOSTART_TASK_NAME);
+        let via_trait2: &dyn AutoStartRegistrar = &registrar2;
+        let err = via_trait2
+            .is_registered()
+            .expect_err("runner error must surface through the trait");
+        assert!(err.contains("拒绝访问"), "{err}");
+        assert!(!registrar2.is_registered(), "固有 bool 语义不变");
     }
 
     #[test]

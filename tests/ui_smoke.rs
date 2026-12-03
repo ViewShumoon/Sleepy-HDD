@@ -3,7 +3,7 @@
 //! 缝隙：`AppController`（公开 API）× 注入 fake（设备/存储/注册器/通知/后台执行器/主线程）×
 //! `MainWindow`/`AppTray` 组件属性与可访问动作。断言文案全部来自 DESIGN.md §4 规格。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,7 @@ use sleepy_hdd::core::{
     NotificationMessage, NotificationSeverity, RestrictedReason, ScheduleTargetState, ScheduleTime,
     ScheduleTimer, SettingsStore, StateStore, VolumeDescriptor,
 };
+use sleepy_hdd::core::testing::FakeDiskOps;
 use sleepy_hdd::ui::{AppTray, DiskCard, MainWindow};
 use slint::{Model, SharedString};
 
@@ -62,110 +63,6 @@ fn managed_disk(number: u32, model: &str, serial: &str, restricted: bool) -> Man
         } else {
             Vec::new()
         },
-    }
-}
-
-#[derive(Default)]
-struct FakeOps {
-    disks: Mutex<Vec<DiskDescriptor>>,
-    volumes: Mutex<Vec<VolumeDescriptor>>,
-    calls: Mutex<Vec<String>>,
-    failing_locks: Mutex<HashSet<String>>,
-    occupants: Mutex<Vec<String>>,
-    ata_unavailable: Mutex<HashSet<u32>>,
-    clear_offline_delay: Mutex<Option<Duration>>,
-}
-
-impl FakeOps {
-    fn set_disks(&self, disks: Vec<DiskDescriptor>, volumes: Vec<VolumeDescriptor>) {
-        *self.disks.lock().unwrap() = disks;
-        *self.volumes.lock().unwrap() = volumes;
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn record(&self, call: impl Into<String>) {
-        self.calls.lock().unwrap().push(call.into());
-    }
-}
-
-impl DiskDeviceOps for FakeOps {
-    fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-        self.disks.lock().unwrap().clone()
-    }
-
-    fn get_seek_penalty(&self, _disk_number: u32) -> Option<bool> {
-        Some(true)
-    }
-
-    fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-        self.volumes.lock().unwrap().clone()
-    }
-
-    fn lock_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("lock:{volume_path}"));
-        !self.failing_locks.lock().unwrap().contains(volume_path)
-    }
-
-    fn dismount_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("dismount:{volume_path}"));
-        true
-    }
-
-    fn unlock_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("unlock:{volume_path}"));
-        true
-    }
-
-    fn pre_read_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("preread:{volume_path}"));
-        true
-    }
-
-    fn flush_write_cache(&self, disk_number: u32) -> bool {
-        self.record(format!("flush:{disk_number}"));
-        true
-    }
-
-    fn standby_immediate(&self, disk_number: u32) -> bool {
-        self.record(format!("standby:{disk_number}"));
-        true
-    }
-
-    fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
-        self.record(format!("occupants:{volume_path}"));
-        self.occupants.lock().unwrap().clone()
-    }
-
-    fn get_boot_system_drive_letters(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn get_pagefile_paths(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn is_dynamic_or_spaces_member(&self, _disk_number: u32) -> bool {
-        false
-    }
-
-    fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
-        !self.ata_unavailable.lock().unwrap().contains(&disk_number)
-    }
-
-    fn set_disk_offline(&self, disk_number: u32) -> bool {
-        self.record(format!("set-offline:{disk_number}"));
-        true
-    }
-
-    fn clear_disk_offline(&self, disk_number: u32) -> bool {
-        self.record(format!("clear-offline:{disk_number}"));
-        if let Some(delay) = *self.clear_offline_delay.lock().unwrap() {
-            std::thread::sleep(delay);
-        }
-        true
     }
 }
 
@@ -376,7 +273,7 @@ struct Harness {
     tray: AppTray,
     controller: Arc<AppController>,
     spawner: Arc<QueuedSpawner>,
-    ops: Arc<FakeOps>,
+    ops: Arc<FakeDiskOps>,
     settings: Arc<MemSettings>,
     state: Arc<MemState>,
     notifier: Arc<Recorder>,
@@ -390,7 +287,9 @@ impl Harness {
     fn build(settings: AppSettings) -> Self {
         init_backend();
 
-        let ops = Arc::new(FakeOps::default());
+        let ops = Arc::new(FakeDiskOps::default());
+        // ui_smoke 的盘全部按机械盘受管处理（inventory fake 语义不同）。
+        *ops.default_seek_penalty.lock().unwrap() = Some(true);
         let settings = Arc::new(MemSettings(Mutex::new(settings)));
         let state = Arc::new(MemState::default());
         let notifier = Arc::new(Recorder::default());
@@ -416,7 +315,6 @@ impl Harness {
             slot: UiSlot::new(),
             exe_path: r"C:\Apps\SleepyHDD.exe".to_string(),
             app_version: "test".to_string(),
-            exit_timeout: Duration::from_secs(5),
         });
         controller.connect(&window, &tray);
 
@@ -475,6 +373,18 @@ fn cards(window: &MainWindow) -> Vec<DiskCard> {
     window.get_disk_cards().iter().collect()
 }
 
+/// 轮询等待条件成立（用于跨线程异步退出路径；超时即断言失败）。
+fn wait_until(condition: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    condition()
+}
+
 fn find_button(window: &MainWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(window, label)
         .next()
@@ -531,10 +441,39 @@ fn empty_state_when_no_managed_disks() {
         h.window.get_empty_state_text().as_str(),
         "未发现受管的机械硬盘"
     );
-    // 顶栏全局按钮在无盘时禁用
+    // 评审 S5 / DESIGN §4.1：无盘不禁用全局按钮（仅全局操作进行中禁用）
     assert_eq!(
         find_button(&h.window, "全部休眠").accessible_enabled(),
-        Some(false)
+        Some(true)
+    );
+    assert_eq!(
+        find_button(&h.window, "全部唤醒").accessible_enabled(),
+        Some(true)
+    );
+}
+
+#[test]
+fn nav_buttons_carry_legacy_tooltips_and_36x36_size() {
+    // 评审 S3 / legacy §3.2：返回箭头 tooltip「返回」、设置齿轮 tooltip「设置」，
+    // 均为 36×36 图标按钮。Tooltip 元素本体需悬停计时器（无法无头断言弹出），
+    // 这里以同一文案的 accessible-description 作为可测镜像 + 尺寸断言。
+    let h = harness();
+
+    let gear = find_button(&h.window, "⚙");
+    assert_eq!(gear.accessible_description().as_deref(), Some("设置"));
+    let gear_size = gear.size();
+    assert!(
+        (gear_size.width - 36.0).abs() < 0.01 && (gear_size.height - 36.0).abs() < 0.01,
+        "设置按钮应为 36×36：{gear_size:?}"
+    );
+
+    click(&h.window, "⚙");
+    let back = find_button(&h.window, "←");
+    assert_eq!(back.accessible_description().as_deref(), Some("返回"));
+    let back_size = back.size();
+    assert!(
+        (back_size.width - 36.0).abs() < 0.01 && (back_size.height - 36.0).abs() < 0.01,
+        "返回按钮应为 36×36：{back_size:?}"
     );
 }
 
@@ -604,12 +543,14 @@ fn restricted_and_unknown_disks_ignore_action_requests() {
 fn lock_failure_shows_error_line_with_occupants_and_toasts() {
     let h = harness();
     h.ops
-        .failing_locks
+        .lock_failures
         .lock()
         .unwrap()
         .insert(r"\\?\Volume{D-0}\\".to_string());
-    *h.ops.occupants.lock().unwrap() =
-        vec!["SearchIndexer.exe".to_string(), "MsMpEng.exe".to_string()];
+    h.ops.set_occupants(
+        r"\\?\Volume{D-0}\\",
+        vec!["SearchIndexer.exe".to_string(), "MsMpEng.exe".to_string()],
+    );
 
     // 触发盘 0 动作（默认动作=休眠）
     let buttons: Vec<ElementHandle> =
@@ -630,7 +571,7 @@ fn lock_failure_shows_error_line_with_occupants_and_toasts() {
     assert!(toasts[0].body.contains("占用进程：SearchIndexer.exe、MsMpEng.exe"));
 
     // 修复后重试成功：红字清除、状态联动
-    h.ops.failing_locks.lock().unwrap().clear();
+    h.ops.lock_failures.lock().unwrap().clear();
     h.controller.request_disk_action(0);
     h.drain();
     assert_eq!(cards(&h.window)[0].error_text.as_str(), "");
@@ -964,34 +905,43 @@ fn tray_placeholder_disk_items_and_quit_wakes_recorded_disks() {
     assert_eq!(h2.controller.disk_state("SN0"), DiskState::Sleeping);
     assert_eq!(h2.tray.get_icon_variant(), view_model::TRAY_ICON_SLEEPING);
 
-    // 托盘“退出”（DESIGN §4.3 唯一退出路径）：wake_all_for_exit + quit_event_loop
+    // 托盘“退出”（DESIGN §4.3 唯一退出路径）：唤醒完成后 quit（评审 S4：异步执行）
     h2.ops.calls.lock().unwrap().clear();
     h2.tray.invoke_quit_requested();
+    assert!(
+        wait_until(|| h2.main.quit_requested.load(Ordering::Relaxed), Duration::from_secs(5)),
+        "退出前应先完成 wake_all_for_exit 再 quit"
+    );
     let calls = h2.ops.calls();
     assert!(
         calls.iter().any(|call| call.starts_with("unlock:")),
         "退出前应唤醒在案盘：{calls:?}"
     );
     assert!(h2.state.entries().is_empty(), "唤醒后清空状态文件");
-    assert!(h2.main.quit_requested.load(Ordering::Relaxed));
 }
 
 #[test]
-fn exit_wake_is_timeout_guarded_and_never_hangs() {
+fn exit_wakes_recorded_disks_to_completion_before_quitting() {
+    // 评审 S4 / DESIGN §2.7：托盘“退出”必须把在案盘全部唤醒**完成后**再退出，
+    // 不设超时放弃（单设备操作本身有界：锁卷 3s 重试 / diskpart 30s）。
     let h = harness();
-    // 制造一条离线在案记录，且清离线属性耗时 400ms；退出超时仅 50ms。
     h.state.seed("SN0", DiskState::Offline);
     *h.ops.clear_offline_delay.lock().unwrap() = Some(Duration::from_millis(400));
-    h.controller.set_exit_timeout(Duration::from_millis(50));
 
-    let started = std::time::Instant::now();
     h.controller.request_exit();
-    let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(350),
-        "退出等待必须被超时守卫限制：{elapsed:?}"
+        !h.main.quit_requested.load(Ordering::Relaxed),
+        "唤醒未完成前不得退出事件循环"
     );
-    assert!(h.main.quit_requested.load(Ordering::Relaxed));
+
+    assert!(
+        wait_until(|| h.main.quit_requested.load(Ordering::Relaxed), Duration::from_secs(5)),
+        "wake_all_for_exit 跑完后必须 quit"
+    );
+    assert!(h.state.entries().is_empty(), "退出唤醒后清空状态文件");
+    let calls = h.ops.calls();
+    assert!(calls.iter().any(|call| call.starts_with("clear-offline:0")));
+    assert!(calls.iter().any(|call| call.starts_with("unlock:")));
 }
 
 #[test]

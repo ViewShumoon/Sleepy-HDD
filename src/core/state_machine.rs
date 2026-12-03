@@ -239,17 +239,6 @@ impl<D: DiskDeviceOps, S: StateStore> DiskStateMachine<D, S> {
             .unwrap_or(DiskState::Online)
     }
 
-    /// 预置内存中的磁盘软件视角状态（不写状态文件、不触发状态变更事件）。
-    pub fn seed_state(&self, serial_number: impl Into<String>, state: DiskState) {
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let serial = serial_number.into();
-        if state == DiskState::Online {
-            states.remove(&serial);
-        } else {
-            states.insert(serial, state);
-        }
-    }
-
     /// 转休眠。
     pub fn sleep(&self, disk: &ManagedDisk) -> DiskOperationResult {
         self.run_exclusive(disk.disk_number, || self.sleep_core(disk))
@@ -507,190 +496,22 @@ impl<D: DiskDeviceOps, S: StateStore> DiskStateMachine<D, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::io;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::core::devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+    use crate::core::devices::DiskBusType;
     use crate::core::inventory::{ManagedDisk, ManagedVolume, RestrictedReason};
     use crate::core::store::{AppSettings, DefaultAction, ScheduleTargetState, SettingsStore, StateStore};
+    use crate::core::testing::{FakeDiskOps as FakeDiskDeviceOps, Gate, ReleaseGateOnDrop};
 
     const VOL_D: &str = r"\\?\Volume{dd-ddata}\";
     const VOL_E: &str = r"\\?\Volume{ee-edata}\";
     const VOL_F: &str = r"\\?\Volume{ff-ffata}\";
 
-    struct Gate {
-        released: Mutex<bool>,
-        cv: Condvar,
-    }
-
-    impl Gate {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                released: Mutex::new(false),
-                cv: Condvar::new(),
-            })
-        }
-
-        fn release(&self) {
-            let mut guard = self.released.lock().unwrap();
-            *guard = true;
-            self.cv.notify_all();
-        }
-
-        fn wait(&self) {
-            let mut guard = self.released.lock().unwrap();
-            while !*guard {
-                guard = self.cv.wait(guard).unwrap();
-            }
-        }
-
-        fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
-            let guard = self.released.lock().unwrap();
-            let (guard, _) = self
-                .cv
-                .wait_timeout_while(guard, timeout, |released| !*released)
-                .unwrap();
-            *guard
-        }
-    }
-
-    struct ReleaseGateOnDrop(Arc<Gate>);
-    impl Drop for ReleaseGateOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeDiskDeviceOps {
-        calls: Mutex<Vec<String>>,
-        lock_failures: Mutex<HashSet<String>>,
-        dismount_failures: Mutex<HashSet<String>>,
-        pre_read_failures: Mutex<HashSet<String>>,
-        flush_failures: Mutex<HashSet<u32>>,
-        standby_failures: Mutex<HashSet<u32>>,
-        set_offline_failures: Mutex<HashSet<u32>>,
-        clear_offline_failures: Mutex<HashSet<u32>>,
-        occupants_by_volume: Mutex<HashMap<String, Vec<String>>>,
-        standby_entered: Mutex<HashMap<u32, Arc<Gate>>>,
-        standby_gates: Mutex<HashMap<u32, Arc<Gate>>>,
-    }
-
-    impl FakeDiskDeviceOps {
-        fn record(&self, call: impl Into<String>) {
-            self.calls.lock().unwrap().push(call.into());
-        }
-
-        fn take_calls(&self) -> Vec<String> {
-            std::mem::take(&mut *self.calls.lock().unwrap())
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
-        }
-
-        fn has_call(&self, prefix: &str) -> bool {
-            self.calls.lock().unwrap().iter().any(|c| c.starts_with(prefix))
-        }
-
-        fn index_of_call(&self, prefix: &str) -> Option<usize> {
-            self.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .position(|c| c.starts_with(prefix))
-        }
-    }
-
-    impl DiskDeviceOps for FakeDiskDeviceOps {
-        fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-            Vec::new()
-        }
-
-        fn get_seek_penalty(&self, _disk_number: u32) -> Option<bool> {
-            Some(true)
-        }
-
-        fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-            Vec::new()
-        }
-
-        fn lock_volume(&self, volume_path: &str) -> bool {
-            self.record(format!("lock:{volume_path}"));
-            !self.lock_failures.lock().unwrap().contains(volume_path)
-        }
-
-        fn dismount_volume(&self, volume_path: &str) -> bool {
-            self.record(format!("dismount:{volume_path}"));
-            !self.dismount_failures.lock().unwrap().contains(volume_path)
-        }
-
-        fn unlock_volume(&self, volume_path: &str) -> bool {
-            self.record(format!("unlock:{volume_path}"));
-            true
-        }
-
-        fn pre_read_volume(&self, volume_path: &str) -> bool {
-            self.record(format!("preread:{volume_path}"));
-            !self.pre_read_failures.lock().unwrap().contains(volume_path)
-        }
-
-        fn flush_write_cache(&self, disk_number: u32) -> bool {
-            self.record(format!("flush:{disk_number}"));
-            !self.flush_failures.lock().unwrap().contains(&disk_number)
-        }
-
-        fn standby_immediate(&self, disk_number: u32) -> bool {
-            self.record(format!("standby:{disk_number}"));
-            let entered = self.standby_entered.lock().unwrap().get(&disk_number).cloned();
-            if let Some(entered) = entered {
-                entered.release();
-            }
-            let gate = self.standby_gates.lock().unwrap().get(&disk_number).cloned();
-            if let Some(gate) = gate {
-                gate.wait();
-            }
-            !self.standby_failures.lock().unwrap().contains(&disk_number)
-        }
-
-        fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
-            self.record(format!("occupants:{volume_path}"));
-            self.occupants_by_volume
-                .lock()
-                .unwrap()
-                .get(volume_path)
-                .cloned()
-                .unwrap_or_default()
-        }
-
-        fn get_boot_system_drive_letters(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn get_pagefile_paths(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn is_dynamic_or_spaces_member(&self, _disk_number: u32) -> bool {
-            false
-        }
-
-        fn probe_ata_pass_through(&self, _disk_number: u32) -> bool {
-            true
-        }
-
-        fn set_disk_offline(&self, disk_number: u32) -> bool {
-            self.record(format!("set-offline:{disk_number}"));
-            !self.set_offline_failures.lock().unwrap().contains(&disk_number)
-        }
-
-        fn clear_disk_offline(&self, disk_number: u32) -> bool {
-            self.record(format!("clear-offline:{disk_number}"));
-            !self.clear_offline_failures.lock().unwrap().contains(&disk_number)
-        }
-    }
+    // Gate / ReleaseGateOnDrop / FakeDiskOps 已收敛到 crate::core::testing（评审 N5），
+    // 以别名保持既有测试代码原样可用。
 
     #[derive(Default)]
     struct FakeStateStore {
@@ -1513,16 +1334,19 @@ mod tests {
     }
 
     #[test]
-    fn state_is_keyed_by_exact_serial_number_and_seed_state_sets_initial_state() {
+    fn state_is_keyed_by_exact_serial_number_across_transitions() {
+        // 键控精确区分大小写（状态文件按序列号）；经由真实转换播种与复位，
+        // 不再依赖测试专用的 seed_state 内部注入口（评审 S6）。
         let fake = Arc::new(FakeDiskDeviceOps::default());
         let machine = DiskStateMachine::new(Arc::clone(&fake), Arc::new(FakeStateStore::default()));
+        let disk = make_disk(1, "HDD1", &[VOL_D]);
 
-        machine.seed_state("HDD1", DiskState::Sleeping);
+        assert!(machine.sleep(&disk).success);
         assert_eq!(machine.state_of("HDD1"), DiskState::Sleeping);
         assert_eq!(machine.state_of("hdd1"), DiskState::Online);
         assert_eq!(machine.state_of("HDD9"), DiskState::Online);
 
-        machine.seed_state("HDD1", DiskState::Online);
+        assert!(machine.wake(&disk).success);
         assert_eq!(machine.state_of("HDD1"), DiskState::Online);
     }
 

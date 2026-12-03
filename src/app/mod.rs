@@ -9,13 +9,11 @@ pub mod dialog;
 pub mod view_model;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use slint::{CloseRequestResponse, ComponentHandle};
 
 use crate::core::{
-    AutoStartRegistrar, FileSettingsStore, FileStateStore, NotificationMessage,
-    NotificationSeverity,
+    FileSettingsStore, FileStateStore, NotificationMessage, NotificationSeverity,
 };
 use crate::ui::{AppTray, MainWindow};
 use crate::win32::{
@@ -28,24 +26,6 @@ use controller::{
     AppController, AppDependencies, EventLoopMainThread, Notifier, ThreadSpawner, TrayIcons,
     UiSlot,
 };
-
-/// `core::AutoStartRegistrar` → `win32::TaskSchedulerAutoStartRegistrar` 适配
-/// （任务名 `"Sleepy HDD 开机自动启动"` 由 win32 层常量保证）。
-struct Win32AutoStart(TaskSchedulerAutoStartRegistrar);
-
-impl AutoStartRegistrar for Win32AutoStart {
-    fn register(&self, exe_path: &str) -> Result<(), String> {
-        self.0.register(exe_path)
-    }
-
-    fn unregister(&self) -> Result<(), String> {
-        self.0.unregister()
-    }
-
-    fn is_registered(&self) -> Result<bool, String> {
-        Ok(self.0.is_registered())
-    }
-}
 
 /// `core::notifications` → WinRT Toast（异常时 `ToastNotifier` 内部降级托盘气泡）。
 struct ToastNotifierSender(ToastNotifier);
@@ -97,9 +77,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings: Arc::new(FileSettingsStore::default()),
         state: Arc::new(FileStateStore::default()),
         ops: Arc::new(Win32DiskDeviceOps::new()),
-        registrar: Arc::new(Win32AutoStart(TaskSchedulerAutoStartRegistrar::new())),
+        // 任务名 `"Sleepy HDD 开机自动启动"` 由 win32 层常量保证（评审 N6：无中间适配层）。
+        registrar: Arc::new(TaskSchedulerAutoStartRegistrar::new()),
         notifier: Arc::new(ToastNotifierSender(ToastNotifier::new())),
-        clock: controller::default_clock(timezone::local_utc_offset_seconds()),
+        clock: controller::default_clock(timezone::local_utc_offset_seconds),
         timer: controller::default_timer(),
         spawner: Arc::new(ThreadSpawner),
         main: Arc::new(EventLoopMainThread),
@@ -109,7 +90,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        exit_timeout: Duration::from_secs(10),
     });
     controller.connect(&window, &tray);
 

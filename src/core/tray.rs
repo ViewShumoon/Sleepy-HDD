@@ -39,7 +39,7 @@ pub struct TrayMenuItemModel {
 /// 全局按钮文案随默认动作、任一磁盘休眠/离线即"睡眠"图标变体。
 pub struct TrayMenuBuilder;
 
-/// 托盘固定文案（DESIGN.md 4.3 / §3.3 菜单结构）。
+/// 托盘固定文案（DESIGN.md §4.3 菜单结构）。
 const OPEN_MAIN_WINDOW_LABEL: &str = "打开主窗口";
 const WAKE_ALL_LABEL: &str = "全部唤醒";
 const EXIT_LABEL: &str = "退出";

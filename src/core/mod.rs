@@ -7,7 +7,42 @@ pub mod notifications;
 pub mod scheduler;
 pub mod state_machine;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod tray;
+
+/// 为"缝隙" trait 一次生成 `impl T for &T` 与 `impl T for Arc<T>` 两个转发
+/// 实现（评审 N2）。
+///
+/// 取舍说明：6 个 seam trait 的这两份手写转发样板合计约 200 行，且委托体
+/// 完全同构（`(**self).方法(参数)`），不存在任何会变的地方——正是宏该吃的
+/// 部分。宏体本身无逻辑；调用处只列"方法名(参数: 类型) -> 返回"清单，与
+/// trait 定义一旦漂移编译立即失败，不存在宏悄悄生成错代码的空间。相较
+/// 之下"删掉 blanket impl 改用 &dyn/Arc<dyn 显式转换"会让全部注入替身的
+/// 测试端产生大量 `as &dyn _` 噪音，改动面远大于本宏。
+macro_rules! delegate_blanket_impls {
+    ($trait:ident {
+        $($method:ident ( $($arg:ident : $arg_ty:ty),* $(,)? ) $( -> $ret:ty )? ;)*
+    }) => {
+        impl<T: $trait + ?Sized> $trait for &T {
+            $(
+                fn $method(&self, $($arg: $arg_ty),*) $( -> $ret )? {
+                    (**self).$method($($arg),*)
+                }
+            )*
+        }
+
+        impl<T: $trait + ?Sized> $trait for std::sync::Arc<T> {
+            $(
+                fn $method(&self, $($arg: $arg_ty),*) $( -> $ret )? {
+                    (**self).$method($($arg),*)
+                }
+            )*
+        }
+    };
+}
+
+pub(crate) use delegate_blanket_impls;
 
 pub use autostart::{AutoStartRegistrar, AutoStartService};
 pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
@@ -29,36 +64,9 @@ pub use store::{
     ScheduleTargetState, ScheduleTime, SettingsStore, StateStore, default_data_dir,
 };
 
-/// 平台能力边界 trait（DESIGN.md §3：`ui/app -> core -> win32` 通过 trait 抽象解耦）。
-pub trait PlatformProbe {
-    fn current_process_id(&self) -> u32;
-    fn toast_aumid(&self) -> &'static str;
-}
-
-/// 生成启动状态摘要文案。
-pub fn startup_status_summary(settings: &AppSettings, probe: &dyn PlatformProbe) -> String {
-    format!(
-        "就绪（默认动作: {:?}, PID: {}, Toast: {}）",
-        settings.default_action,
-        probe.current_process_id(),
-        probe.toast_aumid()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeProbe;
-    impl PlatformProbe for FakeProbe {
-        fn current_process_id(&self) -> u32 {
-            42
-        }
-
-        fn toast_aumid(&self) -> &'static str {
-            "SleepyHdd"
-        }
-    }
 
     #[test]
     fn default_settings_uses_sleep_as_default_action() {
@@ -84,12 +92,5 @@ mod tests {
             AppSettings::parse_or_default("{not valid json"),
             AppSettings::default()
         );
-    }
-
-    #[test]
-    fn startup_summary_uses_injected_platform_probe() {
-        let summary = startup_status_summary(&AppSettings::default(), &FakeProbe);
-        assert!(summary.contains("PID: 42"));
-        assert!(summary.contains("Toast: SleepyHdd"));
     }
 }
