@@ -3870,6 +3870,7 @@ version = "0.1.0"
 dependencies = [
  "embed-manifest",
  "i-slint-backend-testing",
+ "png",
  "serde",
  "serde_json",
  "slint",

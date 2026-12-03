@@ -1,3 +1,8 @@
+pub mod assets;
+pub mod autostart;
+pub mod single_instance;
+pub mod toast;
+
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::core::PlatformProbe;
