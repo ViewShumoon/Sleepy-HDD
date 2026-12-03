@@ -4,6 +4,7 @@ pub mod devices;
 pub mod inventory;
 pub mod lifecycle;
 pub mod notifications;
+pub mod scheduler;
 pub mod state_machine;
 pub mod store;
 pub mod tray;
