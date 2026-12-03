@@ -1,15 +1,17 @@
-use serde::{Deserialize, Serialize};
+pub mod byte_format;
+pub mod devices;
+pub mod inventory;
+pub mod store;
 
-/// 默认动作（GLOSSARY.md）：决定对在线磁盘执行的动作是“休眠”还是“离线”。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum DefaultAction {
-    #[default]
-    Sleep,
-    Offline,
-}
+pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+pub use inventory::{DiskInventory, ManagedDisk, ManagedVolume, RestrictedReason};
+pub use store::{
+    AppSettings, DayOfWeekMask, DefaultAction, DiskSchedule, FileSettingsStore, FileStateStore,
+    ScheduleTargetState, ScheduleTime, SettingsStore, StateStore, default_data_dir,
+};
 
 /// 可操作磁盘的软件视角状态（GLOSSARY.md；受限为展示态，不在此枚举内）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DiskState {
     Online,
     Sleeping,
@@ -20,44 +22,6 @@ pub enum DiskState {
 pub trait PlatformProbe {
     fn current_process_id(&self) -> u32;
     fn toast_aumid(&self) -> &'static str;
-}
-
-/// 应用设置骨架，字段命名兼容 `%LOCALAPPDATA%\SleepyHdd\settings.json`（ADR-0007）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct AppSettings {
-    #[serde(default)]
-    pub default_action: DefaultAction,
-    #[serde(default)]
-    pub auto_start_enabled: bool,
-    #[serde(default = "default_true")]
-    pub wake_pre_read_enabled: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            default_action: DefaultAction::Sleep,
-            auto_start_enabled: false,
-            wake_pre_read_enabled: true,
-        }
-    }
-}
-
-impl AppSettings {
-    /// 解析设置 JSON；内容为空或损坏时安全回退到默认设置。
-    pub fn parse_or_default(json: &str) -> Self {
-        serde_json::from_str(json).unwrap_or_default()
-    }
-
-    /// 序列化为格式化的 JSON 字符串。
-    pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
-    }
 }
 
 /// 生成启动状态摘要文案。
