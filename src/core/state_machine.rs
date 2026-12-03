@@ -239,17 +239,6 @@ impl<D: DiskDeviceOps, S: StateStore> DiskStateMachine<D, S> {
             .unwrap_or(DiskState::Online)
     }
 
-    /// 预置内存中的磁盘软件视角状态（不写状态文件、不触发状态变更事件）。
-    pub fn seed_state(&self, serial_number: impl Into<String>, state: DiskState) {
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let serial = serial_number.into();
-        if state == DiskState::Online {
-            states.remove(&serial);
-        } else {
-            states.insert(serial, state);
-        }
-    }
-
     /// 转休眠。
     pub fn sleep(&self, disk: &ManagedDisk) -> DiskOperationResult {
         self.run_exclusive(disk.disk_number, || self.sleep_core(disk))
@@ -1513,16 +1502,19 @@ mod tests {
     }
 
     #[test]
-    fn state_is_keyed_by_exact_serial_number_and_seed_state_sets_initial_state() {
+    fn state_is_keyed_by_exact_serial_number_across_transitions() {
+        // 键控精确区分大小写（状态文件按序列号）；经由真实转换播种与复位，
+        // 不再依赖测试专用的 seed_state 内部注入口（评审 S6）。
         let fake = Arc::new(FakeDiskDeviceOps::default());
         let machine = DiskStateMachine::new(Arc::clone(&fake), Arc::new(FakeStateStore::default()));
+        let disk = make_disk(1, "HDD1", &[VOL_D]);
 
-        machine.seed_state("HDD1", DiskState::Sleeping);
+        assert!(machine.sleep(&disk).success);
         assert_eq!(machine.state_of("HDD1"), DiskState::Sleeping);
         assert_eq!(machine.state_of("hdd1"), DiskState::Online);
         assert_eq!(machine.state_of("HDD9"), DiskState::Online);
 
-        machine.seed_state("HDD1", DiskState::Online);
+        assert!(machine.wake(&disk).success);
         assert_eq!(machine.state_of("HDD1"), DiskState::Online);
     }
 
