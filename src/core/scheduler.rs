@@ -1,10 +1,15 @@
 //! 定时调度（DESIGN.md 2.6）：纯日期计算 + 可注入时钟/定时器缝隙 + 进程内调度编排。
 //! 无 Win32/chrono 依赖：本地日历运算用 std 整数实现（DST 无关的日粒度算术）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::core::store::{DayOfWeekMask, DiskSchedule, ScheduleTime};
+use crate::core::devices::DiskDeviceOps;
+use crate::core::inventory::DiskInventory;
+use crate::core::notifications::{NotificationMessage, NotificationMessages};
+use crate::core::state_machine::{DiskActionMapping, DiskStateMachine};
+use crate::core::store::{DayOfWeekMask, DiskSchedule, ScheduleTime, SettingsStore, StateStore};
 
 /// 本地日期时间：距 1970-01-01 的整天数 + 当日内秒数，按字典序即时间序。
 /// 仅承载日历算术（无时区换算、DST 无关），供定时策略纯函数与时钟实现复用。
@@ -333,6 +338,162 @@ impl Drop for StdScheduleTimer {
     }
 }
 
+/// 到期判定回看窗口（秒）：容忍定时器回调相对计划时刻的轻微迟到（线程调度抖动）。
+const MISS_LOOKBACK_SECONDS: i64 = 60;
+
+/// 进程内定时调度器（DESIGN.md 2.6）：只维护"最近一次触发"的单个定时器，
+/// 到期后顺序执行全部到点策略——按序列号定位磁盘，复用 `DiskStateMachine`
+/// 与手动完全相同的转换流程；磁盘消失/受限/锁定失败均跳过本次并通知、不重试，
+/// 仅按策略重排下一次触发。策略变更后调用 `reload` 重算。
+pub struct DiskScheduler<D: DiskDeviceOps, S: StateStore> {
+    inventory: DiskInventory<D>,
+    machine: Arc<DiskStateMachine<D, S>>,
+    settings: Arc<dyn SettingsStore>,
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn ScheduleTimer>,
+    subscribers: Mutex<Vec<Arc<dyn Fn(NotificationMessage) + Send + Sync>>>,
+    disposed: AtomicBool,
+}
+
+impl<D: DiskDeviceOps + 'static, S: StateStore + 'static> DiskScheduler<D, S> {
+    pub fn new(
+        inventory: DiskInventory<D>,
+        machine: Arc<DiskStateMachine<D, S>>,
+        settings: Arc<dyn SettingsStore>,
+        clock: Arc<dyn Clock>,
+        timer: Arc<dyn ScheduleTimer>,
+    ) -> Self {
+        Self {
+            inventory,
+            machine,
+            settings,
+            clock,
+            timer,
+            subscribers: Mutex::new(Vec::new()),
+            disposed: AtomicBool::new(false),
+        }
+    }
+
+    /// 订阅托盘通知；回调可能在定时器工作线程触发，订阅方自行编组。
+    pub fn on_notify(&self, sink: impl Fn(NotificationMessage) + Send + Sync + 'static) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(sink));
+    }
+
+    /// 启动调度：读取策略并安排最近一次触发。
+    pub fn start(self: &Arc<Self>) {
+        self.reschedule();
+    }
+
+    /// 策略集合变更后的重排：按最新策略重新计算（覆盖或取消当前安排）。
+    pub fn reload(self: &Arc<Self>) {
+        self.reschedule();
+    }
+
+    fn reschedule(self: &Arc<Self>) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+
+        let now = self.clock.now();
+        let mut earliest: Option<LocalDateTime> = None;
+        for schedule in &self.settings.load().schedules {
+            if let Some(candidate) = ScheduleCalculator::next_occurrence(schedule, &now) {
+                if earliest.is_none_or(|current| candidate < current) {
+                    earliest = Some(candidate);
+                }
+            }
+        }
+
+        let Some(delay_seconds) = earliest.and_then(|when| now.seconds_until(when)) else {
+            self.timer.cancel();
+            return;
+        };
+
+        let weak = Arc::downgrade(self);
+        self.timer.schedule_once(
+            Duration::from_secs(delay_seconds),
+            Box::new(move || {
+                if let Some(scheduler) = weak.upgrade() {
+                    scheduler.on_timer();
+                }
+            }),
+        );
+    }
+
+    fn on_timer(self: &Arc<Self>) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+
+        let now = self.clock.now();
+        let lookback = now.minus_seconds(MISS_LOOKBACK_SECONDS);
+        for schedule in &self.settings.load().schedules {
+            // 回看一个窗口：把"本应在刚刚到期"的策略判为到期。
+            if let Some(due) = ScheduleCalculator::next_occurrence(schedule, &lookback) {
+                if due <= now {
+                    self.fire(schedule);
+                }
+            }
+        }
+
+        self.reschedule();
+    }
+
+    /// 执行单条策略：与手动完全相同的状态机流程；任何失败只通知、不重试。
+    fn fire(&self, schedule: &DiskSchedule) {
+        let disk = self
+            .inventory
+            .enumerate_managed_disks()
+            .into_iter()
+            .find(|d| d.serial_number == schedule.serial_number);
+
+        let Some(disk) = disk else {
+            self.notify(NotificationMessages::schedule_skipped(
+                &schedule.serial_number,
+                "磁盘未接入或不可管理",
+            ));
+            return;
+        };
+
+        if disk.is_restricted() {
+            self.notify(NotificationMessages::schedule_skipped(
+                &disk.model,
+                "磁盘受限，无法操作",
+            ));
+            return;
+        }
+
+        // 状态机按盘串行：与用户手动操作并发时自动排队，流程一致。
+        let result = DiskActionMapping::run_target(schedule.target, &self.machine, &disk);
+        self.notify(if result.success {
+            NotificationMessages::schedule_succeeded(&disk.model, schedule.target)
+        } else {
+            NotificationMessages::schedule_lock_failed(&disk.model, &result)
+        });
+    }
+
+    fn notify(&self, message: NotificationMessage) {
+        let subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for subscriber in subscribers {
+            subscriber(message.clone());
+        }
+    }
+}
+
+impl<D: DiskDeviceOps, S: StateStore> Drop for DiskScheduler<D, S> {
+    fn drop(&mut self) {
+        self.disposed.store(true, Ordering::Release);
+        self.timer.cancel();
+    }
+}
+
 /// 公历 → 距 1970-01-01 的整天数（Howard Hinnant 算法，proleptic Gregorian）。
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
@@ -390,8 +551,14 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use crate::core::store::ScheduleTargetState;
+    use crate::core::devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+    use crate::core::inventory::DiskInventory;
+    use crate::core::notifications::{NotificationMessage, NotificationSeverity};
+    use crate::core::state_machine::{DiskState, DiskStateMachine};
+    use crate::core::store::{AppSettings, ScheduleTargetState, SettingsStore, StateStore};
 
     #[test]
     fn local_date_time_maps_civil_dates_and_weekdays_across_anchors() {
@@ -676,5 +843,486 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         predicate()
+    }
+
+    // ---------- DiskScheduler ----------
+
+    const VOL_D: &str = r"\\?\Volume{dd-ddata}\";
+
+    fn friday_morning() -> LocalDateTime {
+        // 2026-11-06 是周五。
+        LocalDateTime::from_civil(2026, 11, 6, 10, 0, 0).unwrap()
+    }
+
+    fn friday_night() -> LocalDateTime {
+        LocalDateTime::from_civil(2026, 11, 6, 23, 30, 0).unwrap()
+    }
+
+    fn schedule_for(days: DayOfWeekMask, hour: u8, minute: u8, serial: &str) -> DiskSchedule {
+        DiskSchedule {
+            id: format!("s-{serial}-{hour:02}:{minute:02}"),
+            serial_number: serial.to_string(),
+            at: ScheduleTime::from_hm(hour, minute).unwrap(),
+            days,
+            target: ScheduleTargetState::Sleep,
+        }
+    }
+
+    struct SchedCtx {
+        ops: Arc<SchedFakeOps>,
+        store: Arc<SchedFakeStore>,
+        settings: Arc<SchedFakeSettings>,
+        clock: Arc<FakeClock>,
+        timer: Arc<FakeTimer>,
+        notices: Arc<Mutex<Vec<NotificationMessage>>>,
+    }
+
+    fn ctx(schedules: Vec<DiskSchedule>) -> SchedCtx {
+        let ops = Arc::new(SchedFakeOps::default());
+        ops.add_disk(1, "HDD1");
+        ops.add_volume(VOL_D, 1, "D");
+        let settings = Arc::new(SchedFakeSettings::new(AppSettings {
+            schedules,
+            ..AppSettings::default()
+        }));
+        let clock = Arc::new(FakeClock::new(friday_morning()));
+        let timer = Arc::new(FakeTimer::new());
+        let store = Arc::new(SchedFakeStore::default());
+        SchedCtx {
+            ops,
+            store,
+            settings,
+            clock,
+            timer,
+            notices: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    type Sched = DiskScheduler<Arc<SchedFakeOps>, Arc<SchedFakeStore>>;
+
+    fn scheduler(c: &SchedCtx) -> Arc<Sched> {
+        let machine = Arc::new(DiskStateMachine::new(
+            Arc::clone(&c.ops),
+            Arc::clone(&c.store),
+        ));
+        let sched = Arc::new(DiskScheduler::new(
+            DiskInventory::new(Arc::clone(&c.ops)),
+            machine,
+            Arc::clone(&c.settings) as Arc<dyn SettingsStore>,
+            Arc::clone(&c.clock) as Arc<dyn Clock>,
+            Arc::clone(&c.timer) as Arc<dyn ScheduleTimer>,
+        ));
+        let notices = Arc::clone(&c.notices);
+        sched.on_notify(move |message| notices.lock().unwrap().push(message));
+        sched
+    }
+
+    fn notice_titles(c: &SchedCtx) -> Vec<String> {
+        c.notices.lock().unwrap().iter().map(|m| m.title.clone()).collect()
+    }
+
+    #[test]
+    fn start_with_everyday_schedule_arrives_remaining_time_of_today() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1")]);
+        let sched = scheduler(&c);
+
+        sched.start();
+
+        assert_eq!(
+            c.timer.last_delay(),
+            Some(Duration::from_secs(13 * 3600 + 30 * 60))
+        );
+    }
+
+    #[test]
+    fn start_without_schedules_cancels_timer() {
+        let c = ctx(Vec::new());
+        let sched = scheduler(&c);
+
+        sched.start();
+
+        assert_eq!(c.timer.last_delay(), None);
+        assert_eq!(c.timer.cancel_count(), 1);
+    }
+
+    #[test]
+    fn fire_success_runs_manual_flow_notifies_and_reschedules_next_day() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1")]);
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        assert_eq!(
+            c.ops.calls(),
+            vec![
+                format!("lock:{VOL_D}"),
+                format!("dismount:{VOL_D}"),
+                "flush:1".to_string(),
+                "standby:1".to_string(),
+            ]
+        );
+        let notices = c.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "定时任务完成");
+        assert!(notices[0].body.contains("转入休眠"));
+        assert_eq!(notices[0].severity, NotificationSeverity::Info);
+        assert_eq!(c.timer.last_delay(), Some(Duration::from_secs(24 * 3600)));
+    }
+
+    #[test]
+    fn fire_target_offline_executes_offline_flow() {
+        let mut due = schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1");
+        due.target = ScheduleTargetState::Offline;
+        let c = ctx(vec![due]);
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        assert!(c.ops.calls().contains(&"set-offline:1".to_string()));
+        let notices = c.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].body.contains("转入离线"));
+    }
+
+    #[test]
+    fn fire_lock_failure_notifies_with_occupants_and_never_retries() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::FRIDAY, 23, 30, "HDD1")]);
+        c.ops.add_lock_failure(VOL_D);
+        c.ops.set_occupants(VOL_D, vec!["SearchIndexer.exe".to_string()]);
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        // 锁定失败只执行一次完整流程（首卷即败、查占用者；无已锁卷可回滚），绝不重试。
+        assert_eq!(
+            c.ops.calls(),
+            vec![format!("lock:{VOL_D}"), format!("occupants:{VOL_D}")]
+        );
+        let notices = c.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].title.starts_with("定时任务已跳过"));
+        assert!(notices[0].body.contains("SearchIndexer.exe"));
+        // 策略仅周五：顺延一周，不因失败补跑。
+        assert_eq!(c.timer.last_delay(), Some(Duration::from_secs(7 * 24 * 3600)));
+    }
+
+    #[test]
+    fn fire_disk_missing_notifies_skipped_touching_no_device() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "GONE")]);
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        assert!(c.ops.calls().is_empty());
+        let notices = c.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "定时任务已跳过 · GONE");
+        assert!(notices[0].body.contains("磁盘未接入或不可管理"));
+        // 策略保留，仍按原计划重排。
+        assert_eq!(c.timer.last_delay(), Some(Duration::from_secs(24 * 3600)));
+    }
+
+    #[test]
+    fn fire_restricted_disk_notifies_skipped_touching_no_device() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1")]);
+        c.ops.set_ata_probe(1, false); // pass-through 不可用 → 受限
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        assert!(c.ops.calls().is_empty());
+        let notices = c.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].title.starts_with("定时任务已跳过"));
+        assert!(notices[0].body.contains("磁盘受限，无法操作"));
+    }
+
+    #[test]
+    fn reload_recomputes_earliest_occurrence() {
+        let c = ctx(vec![schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1")]);
+        let sched = scheduler(&c);
+        sched.start();
+
+        let mut updated = c.settings.current();
+        updated
+            .schedules
+            .push(schedule_for(DayOfWeekMask::EVERY_DAY, 11, 0, "HDD1"));
+        c.settings.set(updated);
+        sched.reload();
+
+        assert_eq!(c.timer.last_delay(), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn fire_iterates_all_due_schedules_in_one_pass() {
+        let c = ctx(vec![
+            schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "HDD1"),
+            schedule_for(DayOfWeekMask::EVERY_DAY, 23, 30, "GONE"),
+        ]);
+        let sched = scheduler(&c);
+        sched.start();
+        c.clock.set(friday_night());
+
+        c.timer.fire();
+
+        let titles = notice_titles(&c);
+        assert_eq!(
+            titles,
+            ["定时任务完成", "定时任务已跳过 · GONE"]
+        );
+        // 到期顺序执行后统一重排一次。
+        assert_eq!(c.timer.last_delay(), Some(Duration::from_secs(24 * 3600)));
+    }
+
+    #[derive(Default)]
+    struct SchedFakeOps {
+        disks: Mutex<Vec<DiskDescriptor>>,
+        volumes: Mutex<Vec<VolumeDescriptor>>,
+        penalties: Mutex<HashMap<u32, bool>>,
+        ata_probes: Mutex<HashMap<u32, bool>>,
+        calls: Mutex<Vec<String>>,
+        lock_failures: Mutex<HashSet<String>>,
+        occupants: Mutex<HashMap<String, Vec<String>>>,
+    }
+
+    impl SchedFakeOps {
+        fn add_disk(&self, disk_number: u32, serial: &str) {
+            self.penalties.lock().unwrap().insert(disk_number, true);
+            self.disks.lock().unwrap().push(DiskDescriptor {
+                disk_number,
+                bus_type: DiskBusType::Sata,
+                model: "ST1000DM010".to_string(),
+                serial_number: serial.to_string(),
+                size_bytes: 1_000_000_000_000,
+            });
+        }
+
+        fn add_volume(&self, path: &str, disk_number: u32, letter: &str) {
+            self.volumes.lock().unwrap().push(VolumeDescriptor {
+                volume_path: path.to_string(),
+                disk_number: Some(disk_number),
+                drive_letter: Some(letter.to_string()),
+                label: Some("Data".to_string()),
+                total_bytes: Some(500_000_000_000),
+                free_bytes: Some(100_000_000_000),
+            });
+        }
+
+        fn set_ata_probe(&self, disk_number: u32, available: bool) {
+            self.ata_probes.lock().unwrap().insert(disk_number, available);
+        }
+
+        fn add_lock_failure(&self, volume_path: &str) {
+            self.lock_failures.lock().unwrap().insert(volume_path.to_string());
+        }
+
+        fn set_occupants(&self, volume_path: &str, names: Vec<String>) {
+            self.occupants.lock().unwrap().insert(volume_path.to_string(), names);
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl DiskDeviceOps for SchedFakeOps {
+        fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
+            self.disks.lock().unwrap().clone()
+        }
+        fn get_seek_penalty(&self, disk_number: u32) -> Option<bool> {
+            self.penalties.lock().unwrap().get(&disk_number).copied()
+        }
+        fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
+            self.volumes.lock().unwrap().clone()
+        }
+        fn lock_volume(&self, volume_path: &str) -> bool {
+            self.record(format!("lock:{volume_path}"));
+            !self.lock_failures.lock().unwrap().contains(volume_path)
+        }
+        fn dismount_volume(&self, volume_path: &str) -> bool {
+            self.record(format!("dismount:{volume_path}"));
+            true
+        }
+        fn unlock_volume(&self, volume_path: &str) -> bool {
+            self.record(format!("unlock:{volume_path}"));
+            true
+        }
+        fn pre_read_volume(&self, volume_path: &str) -> bool {
+            self.record(format!("preread:{volume_path}"));
+            true
+        }
+        fn flush_write_cache(&self, disk_number: u32) -> bool {
+            self.record(format!("flush:{disk_number}"));
+            true
+        }
+        fn standby_immediate(&self, disk_number: u32) -> bool {
+            self.record(format!("standby:{disk_number}"));
+            true
+        }
+        fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
+            self.record(format!("occupants:{volume_path}"));
+            self.occupants
+                .lock()
+                .unwrap()
+                .get(volume_path)
+                .cloned()
+                .unwrap_or_default()
+        }
+        fn get_boot_system_drive_letters(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_pagefile_paths(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn is_dynamic_or_spaces_member(&self, _disk_number: u32) -> bool {
+            false
+        }
+        fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
+            self.ata_probes
+                .lock()
+                .unwrap()
+                .get(&disk_number)
+                .copied()
+                .unwrap_or(true)
+        }
+        fn set_disk_offline(&self, disk_number: u32) -> bool {
+            self.record(format!("set-offline:{disk_number}"));
+            true
+        }
+        fn clear_disk_offline(&self, disk_number: u32) -> bool {
+            self.record(format!("clear-offline:{disk_number}"));
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct SchedFakeStore {
+        entries: Mutex<HashMap<String, DiskState>>,
+    }
+
+    impl StateStore for SchedFakeStore {
+        fn record(&self, serial_number: &str, state: DiskState) -> io::Result<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(serial_number.to_string(), state);
+            Ok(())
+        }
+        fn forget(&self, serial_number: &str) -> io::Result<()> {
+            self.entries.lock().unwrap().remove(serial_number);
+            Ok(())
+        }
+        fn load(&self) -> HashMap<String, DiskState> {
+            self.entries.lock().unwrap().clone()
+        }
+    }
+
+    struct SchedFakeSettings {
+        current: Mutex<AppSettings>,
+    }
+
+    impl SchedFakeSettings {
+        fn new(initial: AppSettings) -> Self {
+            Self {
+                current: Mutex::new(initial),
+            }
+        }
+        fn current(&self) -> AppSettings {
+            self.current.lock().unwrap().clone()
+        }
+        fn set(&self, value: AppSettings) {
+            *self.current.lock().unwrap() = value;
+        }
+    }
+
+    impl SettingsStore for SchedFakeSettings {
+        fn load(&self) -> AppSettings {
+            self.current()
+        }
+        fn save(&self, settings: &AppSettings) -> io::Result<()> {
+            *self.current.lock().unwrap() = settings.clone();
+            Ok(())
+        }
+    }
+
+    struct FakeClock {
+        now: Mutex<LocalDateTime>,
+    }
+
+    impl FakeClock {
+        fn new(initial: LocalDateTime) -> Self {
+            Self {
+                now: Mutex::new(initial),
+            }
+        }
+        fn set(&self, value: LocalDateTime) {
+            *self.now.lock().unwrap() = value;
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> LocalDateTime {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTimerInner {
+        last_delay: Option<Duration>,
+        cancel_count: usize,
+        pending: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    struct FakeTimer {
+        inner: Mutex<FakeTimerInner>,
+    }
+
+    impl FakeTimer {
+        fn new() -> Self {
+            Self {
+                inner: Mutex::new(FakeTimerInner::default()),
+            }
+        }
+        fn last_delay(&self) -> Option<Duration> {
+            self.inner.lock().unwrap().last_delay
+        }
+        fn cancel_count(&self) -> usize {
+            self.inner.lock().unwrap().cancel_count
+        }
+        /// 模拟定时器到期：执行待决回调（无待决安排时为空操作）。
+        fn fire(&self) {
+            let callback = self.inner.lock().unwrap().pending.take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+
+    impl ScheduleTimer for FakeTimer {
+        fn schedule_once(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.last_delay = Some(delay);
+            inner.pending = Some(callback);
+        }
+        fn cancel(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.last_delay = None;
+            inner.pending = None;
+            inner.cancel_count += 1;
+        }
     }
 }

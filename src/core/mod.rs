@@ -9,7 +9,13 @@ pub mod state_machine;
 pub mod store;
 pub mod tray;
 
+pub use autostart::{AutoStartRegistrar, AutoStartService};
 pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+pub use lifecycle::DiskLifecycle;
+pub use scheduler::{
+    Clock, DiskScheduler, LocalDateTime, ScheduleCalculator, ScheduleTimer, StdScheduleTimer,
+    SystemClock,
+};
 pub use notifications::{
     NotificationMessage, NotificationMessages, NotificationSeverity,
 };
