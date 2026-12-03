@@ -5,7 +5,7 @@ use std::io;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -397,6 +397,54 @@ pub trait StateStore: Send + Sync {
 
     /// 读取全部在案记录：序列号 -> 状态。
     fn load(&self) -> HashMap<String, DiskState>;
+}
+
+impl<T: SettingsStore + ?Sized> SettingsStore for &T {
+    fn load(&self) -> AppSettings {
+        (**self).load()
+    }
+
+    fn save(&self, settings: &AppSettings) -> io::Result<()> {
+        (**self).save(settings)
+    }
+}
+
+impl<T: SettingsStore + ?Sized> SettingsStore for Arc<T> {
+    fn load(&self) -> AppSettings {
+        (**self).load()
+    }
+
+    fn save(&self, settings: &AppSettings) -> io::Result<()> {
+        (**self).save(settings)
+    }
+}
+
+impl<T: StateStore + ?Sized> StateStore for &T {
+    fn record(&self, serial_number: &str, state: DiskState) -> io::Result<()> {
+        (**self).record(serial_number, state)
+    }
+
+    fn forget(&self, serial_number: &str) -> io::Result<()> {
+        (**self).forget(serial_number)
+    }
+
+    fn load(&self) -> HashMap<String, DiskState> {
+        (**self).load()
+    }
+}
+
+impl<T: StateStore + ?Sized> StateStore for Arc<T> {
+    fn record(&self, serial_number: &str, state: DiskState) -> io::Result<()> {
+        (**self).record(serial_number, state)
+    }
+
+    fn forget(&self, serial_number: &str) -> io::Result<()> {
+        (**self).forget(serial_number)
+    }
+
+    fn load(&self) -> HashMap<String, DiskState> {
+        (**self).load()
+    }
 }
 
 /// 根据给定的 `LOCALAPPDATA` 根目录解析数据目录：
