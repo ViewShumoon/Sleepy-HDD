@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod byte_format;
 pub mod devices;
 pub mod inventory;
