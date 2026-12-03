@@ -1,58 +1,577 @@
-import { VerticalBox, Button } from "std-widgets.slint";
+// Sleepy HDD — 完整界面（DESIGN.md §4.1–4.3）：主窗口磁盘页/设置页/新增策略弹窗 + 托盘。
+// 文案唯一真源在 Rust（core 的 DiskActionMapping / TrayMenuBuilder / view_model 纯函数），
+// 此处只做展示与用户事件上报；本文件不含任何业务判定。
+
+import {
+    HorizontalBox,
+    Button,
+    ComboBox,
+    CheckBox,
+    Switch,
+    SpinBox,
+    RadioGroup,
+    ScrollView,
+    Palette,
+} from "std-widgets.slint";
+
+// ---------- 视图数据（由 src/app 的纯函数从 core 快照转换而来） ----------
+
+export struct VolumeRow {
+    name: string,   // "D: Data"（无卷标时 "D:"）
+    usage: string,  // "已用 123 GB / 共 466 GB"
+}
+
+export struct DiskCard {
+    disk-number: int,
+    title: string,         // 型号，空则 "磁盘 #N"
+    capacity: string,      // "931 GB" / "容量未知"
+    volumes: [VolumeRow],
+    badge-kind: int,       // 0=在线 1=休眠 2=离线 3=受限
+    badge-text: string,    // "在线" / "休眠" / "离线" / "受限 · {主因}"
+    badge-tooltip: string, // 受限盘：全部原因 "；" 连接；其余为空
+    action-label: string,  // "休眠" / "离线" / "唤醒"；受限为空
+    has-action: bool,      // 受限 → false（DESIGN §4.1：无按钮）
+    action-enabled: bool,  // 本盘忙态禁用
+    error-text: string,    // 红字：" 占用进程：a、b" 形式的失败反馈
+}
+
+export struct ScheduleRow {
+    id: string,
+    summary: string, // "{DiskLabel} · {HH:mm} · {周一、周二…} → {休眠|离线}"
+    warning: string, // "" / "磁盘缺失" / "受限"
+}
+
+export struct TrayMenuItem {
+    text: string,
+    enabled: bool,
+    disk-number: int,
+}
+
+// ---------- 主窗口 ----------
 
 export component MainWindow inherits Window {
+    // 状态徽章配色（DESIGN.md §4.1 / legacy 色板）
+    pure function badgeBackground(kind: int) -> color {
+        if (kind == 0) { return #2e7d32; } // 在线：绿
+        if (kind == 1) { return #f9a825; } // 休眠：黄
+        if (kind == 2) { return #9e9e9e; } // 离线：灰
+        return #c62828;                    // 受限：红
+    }
+
     title: "Sleepy HDD";
     preferred-width: 800px;
     preferred-height: 600px;
+    min-width: 640px;
+    min-height: 480px;
+    // 窗口图标用内嵌 PNG（Slint 1.19 运行时不解码 ICO，app.ico 保留给 AUMID/清单注册用）。
+    icon: @image-url("../assets/tray-normal.png");
 
-    in-out property <string> status-text: "就绪";
-    in-out property <int> managed-disk-count: 0;
+    // --- 页面导航（磁盘页 ↔ 设置页） ---
+    in-out property <bool> show-settings: false;
+    in property <string> page-title: root.show-settings ? "设置" : "机械硬盘";
+
+    // --- 磁盘页 ---
+    in property <[DiskCard]> disk-cards;
+    in property <bool> has-disks: root.disk-cards.length > 0;
+    in property <string> all-action-label: "全部休眠";  // "全部休眠"/"全部离线"
+    in property <bool> global-busy: false;
+    in property <string> empty-state-text: "未发现受管的机械硬盘";
+    in property <string> wake-all-label: "全部唤醒";
+
+    // --- 设置页 ---
+    in-out property <int> default-action-index: 0;      // 0=休眠 1=离线
+    in-out property <bool> auto-start: false;
+    in property <[ScheduleRow]> schedule-rows;
+    in property <bool> refreshing: false;
+    in property <string> about-text: "Sleepy HDD";
+    in property <string> about-description: "手动控制内置机械硬盘休眠/离线的 Windows 工具。";
+
+    // --- 新增策略弹窗（字段默认值按 DESIGN/legacy：23:30、周一～周日全选、目标=休眠） ---
+    in property <bool> show-dialog: false;
+    in property <[string]> dialog-disk-options;         // "{Model} · {SerialNumber}"
+    in property <[string]> dialog-disk-serials;         // 对应序列号
+    in-out property <int> dialog-disk-index: 0;
+    in property <string> dialog-serial: root.dialog-disk-index >= 0 && root.dialog-disk-index < root.dialog-disk-serials.length
+        ? root.dialog-disk-serials[root.dialog-disk-index] : "";
+    in-out property <int> dialog-hour: 23;
+    in-out property <int> dialog-minute: 30;
+    in-out property <[bool]> dialog-days: [true, true, true, true, true, true, true]; // 周一～周日
+    in-out property <int> dialog-target: 0;             // 0=休眠 1=离线
+    in property <bool> dialog-can-save: false;          // Rust 校验（app::dialog::can_save）
+    in property <[string]> day-labels: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+    // --- 回调 ---
+    callback sleep-all-requested();
+    callback wake-all-requested();
+    callback disk-action-requested(int);
     callback refresh-requested();
+    callback default-action-selected(int);
+    callback auto-start-toggled(bool);
+    callback add-schedule-requested();
+    callback delete-schedule-requested(string);
+    callback dialog-input-changed();
+    callback save-schedule-requested(string, int, int, int);
+    callback cancel-dialog-requested();
 
-    VerticalBox {
+    // 用户信号全部走组件回调（selected/toggled/edited）；Slint 的 `changed`
+    // 处理器对外部 setter 不触发，绑定本身仍是响应式的。
+
+    VerticalLayout {
         padding: 24px;
         spacing: 12px;
 
-        Text {
-            text: "Sleepy HDD";
-            font-size: 20px;
-            font-weight: 600;
+        // --- 顶栏：返回箭头 + 页面标题 + 设置按钮 ---
+        HorizontalLayout {
+            spacing: 8px;
+
+            if root.show-settings: Button {
+                text: "←";
+                min-width: 36px;
+                height: 36px;
+                clicked => { root.show-settings = false; }
+            }
+
+            Text {
+                text: root.page-title;
+                font-size: 24px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            if !root.show-settings: Button {
+                text: "⚙";
+                min-width: 36px;
+                height: 36px;
+                clicked => { root.show-settings = true; }
+            }
         }
 
-        Text {
-            text: root.status-text;
+        // --- 磁盘页 ---
+        if !root.show-settings: VerticalLayout {
+            spacing: 12px;
+
+            // 全局动作行（文案跟随默认动作，全局忙态禁用）
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Button {
+                    text: root.all-action-label;
+                    enabled: !root.global-busy && root.has-disks;
+                    clicked => { root.sleep-all-requested(); }
+                }
+                Button {
+                    text: root.wake-all-label;
+                    enabled: !root.global-busy && root.has-disks;
+                    clicked => { root.wake-all-requested(); }
+                }
+            }
+
+            if root.has-disks: ScrollView {
+                VerticalLayout {
+                    x: 0;
+                    width: parent.width;
+                    spacing: 12px;
+
+                    for card in root.disk-cards: Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        background: Palette.control-background;
+                        min-height: card-content.min-height + 32px;
+
+                        card-content := VerticalLayout {
+                            x: 16px;
+                            y: 16px;
+                            width: parent.width - 32px;
+                            height: parent.height - 32px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: card.title;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+
+                                badge := Rectangle {
+                                    border-radius: 4px;
+                                    background: root.badgeBackground(card.badge-kind);
+                                    width: badge-text.preferred-width + 16px;
+                                    height: 20px;
+
+                                    badge-text := Text {
+                                        text: card.badge-text;
+                                        color: white;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    if card.badge-tooltip != "": Tooltip {
+                                        text: @markdown("\{card.badge-tooltip}");
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: card.capacity;
+                                font-size: 12px;
+                                color: Palette.alternate-foreground;
+                            }
+
+                            for volume in card.volumes: HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: volume.name;
+                                    font-size: 13px;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: volume.usage;
+                                    font-size: 12px;
+                                    color: Palette.alternate-foreground;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    visible: card.error-text != "";
+                                    text: card.error-text;
+                                    color: #c62828;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    max-width: 360px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: top;
+                                }
+
+                                Rectangle { horizontal-stretch: 1; visible: card.error-text == ""; }
+
+                                Button {
+                                    visible: card.has-action;
+                                    text: card.action-label;
+                                    enabled: card.action-enabled;
+                                    clicked => { root.disk-action-requested(card.disk-number); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !root.has-disks: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+
+                Image {
+                    source: @image-url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIyNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOGU4ZThlIiBzdHJva2Utd2lkdGg9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSI1IiBmaWxsPSIjOGU4ZThlIi8+PC9zdmc+");
+                    width: 64px;
+                    height: 64px;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.empty-state-text;
+                    font-size: 14px;
+                    color: Palette.alternate-foreground;
+                    horizontal-alignment: center;
+                }
+            }
         }
 
-        Button {
-            text: "刷新磁盘列表";
-            clicked => {
-                root.refresh-requested();
+        // --- 设置页（legacy 规格：内容最大宽 520、左对齐） ---
+        if root.show-settings: ScrollView {
+            VerticalLayout {
+                x: 0;
+                y: 0;
+                width: min(520px, parent.width);
+                spacing: 20px;
+
+                // 默认动作
+                VerticalLayout {
+                    spacing: 4px;
+
+                    Text { text: "默认动作"; font-size: 16px; font-weight: 600; }
+                    Text {
+                        text: "对在线磁盘执行的动作；顶栏全局按钮与磁盘卡片按钮均随此设置。";
+                        font-size: 12px;
+                        color: Palette.alternate-foreground;
+                        wrap: word-wrap;
+                    }
+                    ComboBox {
+                        model: ["休眠", "离线"];
+                        current-index <=> root.default-action-index;
+                        selected(value) => {
+                            root.default-action-selected(value == "离线" ? 1 : 0);
+                        }
+                        width: 200px;
+                        horizontal-stretch: 0;
+                    }
+                }
+
+                // 开机自动启动
+                VerticalLayout {
+                    spacing: 4px;
+
+                    Text { text: "开机自动启动"; font-size: 16px; font-weight: 600; }
+                    Text {
+                        text: "登录后由任务计划程序以最高权限自动运行 Sleepy HDD，使定时策略在重启后继续生效。";
+                        font-size: 12px;
+                        color: Palette.alternate-foreground;
+                        wrap: word-wrap;
+                    }
+                    Switch {
+                        checked <=> root.auto-start;
+                        toggled => { root.auto-start-toggled(self.checked); }
+                    }
+                }
+
+                // 定时策略
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text { text: "定时策略"; font-size: 16px; font-weight: 600; }
+                    Text {
+                        text: "在指定星期与时刻把指定磁盘转入指定状态；锁不住则跳过本次并托盘通知，不重试。";
+                        font-size: 12px;
+                        color: Palette.alternate-foreground;
+                        wrap: word-wrap;
+                    }
+
+                    for row in root.schedule-rows: HorizontalLayout {
+                        spacing: 8px;
+
+                        Text {
+                            text: row.summary;
+                            font-size: 13px;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            visible: row.warning != "";
+                            text: row.warning;
+                            font-size: 12px;
+                            color: #c62828;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: "删除";
+                            clicked => { root.delete-schedule-requested(row.id); }
+                        }
+                    }
+
+                    Button {
+                        text: "新增策略";
+                        clicked => { root.add-schedule-requested(); }
+                        horizontal-stretch: 0;
+                    }
+                }
+
+                // 手动刷新（ADR-0008：无热插拔监听，唯一运行期更新入口）
+                Button {
+                    text: "刷新磁盘列表";
+                    enabled: !root.refreshing;
+                    clicked => { root.refresh-requested(); }
+                    horizontal-stretch: 0;
+                }
+
+                // 关于
+                VerticalLayout {
+                    spacing: 4px;
+
+                    Text { text: "关于"; font-size: 16px; font-weight: 600; }
+                    Text { text: root.about-text; font-size: 13px; }
+                    Text {
+                        text: root.about-description;
+                        font-size: 12px;
+                        color: Palette.alternate-foreground;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 新增策略弹窗（覆盖式卡片） ---
+    if root.show-dialog: overlay := Rectangle {
+        background: #20202066;
+
+        TouchArea {} // 吞掉遮罩上的点击，模态化
+
+        dialog-card := Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            background: Palette.background;
+            width: min(440px, parent.width - 48px);
+            height: dialog-content.min-height + 40px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+
+            dialog-content := VerticalLayout {
+                x: 20px;
+                y: 20px;
+                width: parent.width - 40px;
+                spacing: 10px;
+
+                Text { text: "新增定时策略"; font-size: 16px; font-weight: 600; }
+
+                Text { text: "磁盘"; font-size: 12px; color: Palette.alternate-foreground; }
+                ComboBox {
+                    model: root.dialog-disk-options;
+                    current-index <=> root.dialog-disk-index;
+                    selected(_) => { root.dialog-input-changed(); }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "触发时间";
+                        font-size: 12px;
+                        color: Palette.alternate-foreground;
+                        vertical-alignment: center;
+                    }
+                    SpinBox {
+                        value <=> root.dialog-hour;
+                        minimum: 0;
+                        maximum: 23;
+                        edited(_) => { root.dialog-input-changed(); }
+                    }
+                    Text { text: "时"; vertical-alignment: center; }
+                    SpinBox {
+                        value <=> root.dialog-minute;
+                        minimum: 0;
+                        maximum: 59;
+                        edited(_) => { root.dialog-input-changed(); }
+                    }
+                    Text { text: "分"; vertical-alignment: center; }
+                }
+
+                Text { text: "重复星期"; font-size: 12px; color: Palette.alternate-foreground; }
+                HorizontalBox {
+                    for day-name[index] in root.day-labels: CheckBox {
+                        text: day-name;
+                        checked: root.dialog-days[index];
+                        toggled => {
+                            root.dialog-days[index] = self.checked;
+                            root.dialog-input-changed();
+                        }
+                    }
+                }
+
+                Text { text: "目标状态"; font-size: 12px; color: Palette.alternate-foreground; }
+                RadioGroup {
+                    orientation: horizontal;
+
+                    RadioButton {
+                        text: "休眠";
+                        checked: root.dialog-target == 0;
+                        toggled => {
+                            if (self.checked) { root.dialog-target = 0; }
+                        }
+                    }
+                    RadioButton {
+                        text: "离线";
+                        checked: root.dialog-target == 1;
+                        toggled => {
+                            if (self.checked) { root.dialog-target = 1; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Button {
+                        text: "取消";
+                        clicked => { root.cancel-dialog-requested(); }
+                    }
+                    Button {
+                        text: "保存";
+                        primary: true;
+                        enabled: root.dialog-can-save;
+                        clicked => {
+                            root.save-schedule-requested(
+                                root.dialog-serial,
+                                root.dialog-hour,
+                                root.dialog-minute,
+                                root.dialog-target
+                            );
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+// ---------- 托盘（DESIGN.md §4.3） ----------
+// 动态部分（每盘快捷切换项 / 无盘占位项）由 core::TrayMenuBuilder 生成后经
+// app::view_model 转换注入 disk-items；固定项在 Menu 声明中给出。
+
 export component AppTray inherits SystemTrayIcon {
     tooltip: "Sleepy HDD";
+    title: "Sleepy HDD";
+
+    in property <image> normal-icon;
+    in property <image> sleeping-icon;
+    in-out property <int> icon-variant: 0; // 0=常态 1=睡眠变体
+    in property <string> all-action-label: "全部休眠";
+    in property <[TrayMenuItem]> disk-items;
+
+    icon: root.icon-variant == 1 ? root.sleeping-icon : root.normal-icon;
 
     callback show-window();
+    callback disk-item-activated(int);
+    callback all-action();
+    callback wake-all();
     callback quit-requested();
 
     Menu {
         MenuItem {
             title: "打开主窗口";
-            activated => {
-                root.show-window();
-            }
+            activated => { root.show-window(); }
         }
 
-        MenuSeparator { }
+        MenuSeparator {}
+
+        for entry in root.disk-items: MenuItem {
+            title: entry.text;
+            enabled: entry.enabled;
+            activated => { root.disk-item-activated(entry.disk-number); }
+        }
+
+        MenuSeparator {}
+
+        MenuItem {
+            title: root.all-action-label;
+            activated => { root.all-action(); }
+        }
+        MenuItem {
+            title: "全部唤醒";
+            activated => { root.wake-all(); }
+        }
+
+        MenuSeparator {}
 
         MenuItem {
             title: "退出";
-            activated => {
-                root.quit-requested();
-            }
+            activated => { root.quit-requested(); }
         }
     }
+
+    // Windows 上左键点击托盘图标即显示并聚焦主窗口（DESIGN.md §4.3）。
+    // SystemTrayIcon 的 `clicked` 是根元素内建回调，转发到 `show-window` 供 Rust 绑定。
+    clicked => { root.show-window(); }
 }
