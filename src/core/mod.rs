@@ -7,6 +7,8 @@ pub mod notifications;
 pub mod scheduler;
 pub mod state_machine;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod tray;
 
 /// 为"缝隙" trait 一次生成 `impl T for &T` 与 `impl T for Arc<T>` 两个转发

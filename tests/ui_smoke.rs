@@ -3,7 +3,7 @@
 //! 缝隙：`AppController`（公开 API）× 注入 fake（设备/存储/注册器/通知/后台执行器/主线程）×
 //! `MainWindow`/`AppTray` 组件属性与可访问动作。断言文案全部来自 DESIGN.md §4 规格。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,7 @@ use sleepy_hdd::core::{
     NotificationMessage, NotificationSeverity, RestrictedReason, ScheduleTargetState, ScheduleTime,
     ScheduleTimer, SettingsStore, StateStore, VolumeDescriptor,
 };
+use sleepy_hdd::core::testing::FakeDiskOps;
 use sleepy_hdd::ui::{AppTray, DiskCard, MainWindow};
 use slint::{Model, SharedString};
 
@@ -62,110 +63,6 @@ fn managed_disk(number: u32, model: &str, serial: &str, restricted: bool) -> Man
         } else {
             Vec::new()
         },
-    }
-}
-
-#[derive(Default)]
-struct FakeOps {
-    disks: Mutex<Vec<DiskDescriptor>>,
-    volumes: Mutex<Vec<VolumeDescriptor>>,
-    calls: Mutex<Vec<String>>,
-    failing_locks: Mutex<HashSet<String>>,
-    occupants: Mutex<Vec<String>>,
-    ata_unavailable: Mutex<HashSet<u32>>,
-    clear_offline_delay: Mutex<Option<Duration>>,
-}
-
-impl FakeOps {
-    fn set_disks(&self, disks: Vec<DiskDescriptor>, volumes: Vec<VolumeDescriptor>) {
-        *self.disks.lock().unwrap() = disks;
-        *self.volumes.lock().unwrap() = volumes;
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn record(&self, call: impl Into<String>) {
-        self.calls.lock().unwrap().push(call.into());
-    }
-}
-
-impl DiskDeviceOps for FakeOps {
-    fn enumerate_disks(&self) -> Vec<DiskDescriptor> {
-        self.disks.lock().unwrap().clone()
-    }
-
-    fn get_seek_penalty(&self, _disk_number: u32) -> Option<bool> {
-        Some(true)
-    }
-
-    fn enumerate_volumes(&self) -> Vec<VolumeDescriptor> {
-        self.volumes.lock().unwrap().clone()
-    }
-
-    fn lock_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("lock:{volume_path}"));
-        !self.failing_locks.lock().unwrap().contains(volume_path)
-    }
-
-    fn dismount_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("dismount:{volume_path}"));
-        true
-    }
-
-    fn unlock_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("unlock:{volume_path}"));
-        true
-    }
-
-    fn pre_read_volume(&self, volume_path: &str) -> bool {
-        self.record(format!("preread:{volume_path}"));
-        true
-    }
-
-    fn flush_write_cache(&self, disk_number: u32) -> bool {
-        self.record(format!("flush:{disk_number}"));
-        true
-    }
-
-    fn standby_immediate(&self, disk_number: u32) -> bool {
-        self.record(format!("standby:{disk_number}"));
-        true
-    }
-
-    fn get_occupying_processes(&self, volume_path: &str) -> Vec<String> {
-        self.record(format!("occupants:{volume_path}"));
-        self.occupants.lock().unwrap().clone()
-    }
-
-    fn get_boot_system_drive_letters(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn get_pagefile_paths(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn is_dynamic_or_spaces_member(&self, _disk_number: u32) -> bool {
-        false
-    }
-
-    fn probe_ata_pass_through(&self, disk_number: u32) -> bool {
-        !self.ata_unavailable.lock().unwrap().contains(&disk_number)
-    }
-
-    fn set_disk_offline(&self, disk_number: u32) -> bool {
-        self.record(format!("set-offline:{disk_number}"));
-        true
-    }
-
-    fn clear_disk_offline(&self, disk_number: u32) -> bool {
-        self.record(format!("clear-offline:{disk_number}"));
-        if let Some(delay) = *self.clear_offline_delay.lock().unwrap() {
-            std::thread::sleep(delay);
-        }
-        true
     }
 }
 
@@ -376,7 +273,7 @@ struct Harness {
     tray: AppTray,
     controller: Arc<AppController>,
     spawner: Arc<QueuedSpawner>,
-    ops: Arc<FakeOps>,
+    ops: Arc<FakeDiskOps>,
     settings: Arc<MemSettings>,
     state: Arc<MemState>,
     notifier: Arc<Recorder>,
@@ -390,7 +287,9 @@ impl Harness {
     fn build(settings: AppSettings) -> Self {
         init_backend();
 
-        let ops = Arc::new(FakeOps::default());
+        let ops = Arc::new(FakeDiskOps::default());
+        // ui_smoke 的盘全部按机械盘受管处理（inventory fake 语义不同）。
+        *ops.default_seek_penalty.lock().unwrap() = Some(true);
         let settings = Arc::new(MemSettings(Mutex::new(settings)));
         let state = Arc::new(MemState::default());
         let notifier = Arc::new(Recorder::default());
@@ -644,12 +543,14 @@ fn restricted_and_unknown_disks_ignore_action_requests() {
 fn lock_failure_shows_error_line_with_occupants_and_toasts() {
     let h = harness();
     h.ops
-        .failing_locks
+        .lock_failures
         .lock()
         .unwrap()
         .insert(r"\\?\Volume{D-0}\\".to_string());
-    *h.ops.occupants.lock().unwrap() =
-        vec!["SearchIndexer.exe".to_string(), "MsMpEng.exe".to_string()];
+    h.ops.set_occupants(
+        r"\\?\Volume{D-0}\\",
+        vec!["SearchIndexer.exe".to_string(), "MsMpEng.exe".to_string()],
+    );
 
     // 触发盘 0 动作（默认动作=休眠）
     let buttons: Vec<ElementHandle> =
@@ -670,7 +571,7 @@ fn lock_failure_shows_error_line_with_occupants_and_toasts() {
     assert!(toasts[0].body.contains("占用进程：SearchIndexer.exe、MsMpEng.exe"));
 
     // 修复后重试成功：红字清除、状态联动
-    h.ops.failing_locks.lock().unwrap().clear();
+    h.ops.lock_failures.lock().unwrap().clear();
     h.controller.request_disk_action(0);
     h.drain();
     assert_eq!(cards(&h.window)[0].error_text.as_str(), "");
