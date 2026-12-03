@@ -745,7 +745,10 @@ pub fn default_timer() -> Arc<dyn ScheduleTimer> {
     Arc::new(StdScheduleTimer::new())
 }
 
-/// 默认真机时钟：本地时间 = UNIX 秒 + 注入的本地偏移秒（Win32 时区信息）。
-pub fn default_clock(local_offset_seconds: i64) -> Arc<dyn Clock> {
-    Arc::new(SystemClock::new(local_offset_seconds))
+/// 默认真机时钟：本地时间 = UNIX 秒 + **每次 now() 重新查询**的本地 UTC 偏移
+/// （偏移 provider 由 app 入口注入 Win32 时区查询，评审 S2：夏令时/改时区即时生效）。
+pub fn default_clock(
+    offset_provider: impl Fn() -> i64 + Send + Sync + 'static,
+) -> Arc<dyn Clock> {
+    Arc::new(SystemClock::with_offset_provider(offset_provider))
 }

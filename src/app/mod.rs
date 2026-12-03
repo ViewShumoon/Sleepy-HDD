@@ -99,7 +99,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ops: Arc::new(Win32DiskDeviceOps::new()),
         registrar: Arc::new(Win32AutoStart(TaskSchedulerAutoStartRegistrar::new())),
         notifier: Arc::new(ToastNotifierSender(ToastNotifier::new())),
-        clock: controller::default_clock(timezone::local_utc_offset_seconds()),
+        clock: controller::default_clock(timezone::local_utc_offset_seconds),
         timer: controller::default_timer(),
         spawner: Arc::new(ThreadSpawner),
         main: Arc::new(EventLoopMainThread),

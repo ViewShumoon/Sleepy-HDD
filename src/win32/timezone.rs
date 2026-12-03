@@ -1,5 +1,6 @@
-//! 本地时区偏移（DESIGN.md：`SystemClock` 需要应用层注入本地 UTC 偏移）。
-//! Rust std 无时区数据库；目标环境中国大陆（UTC+8）无夏令时，按当前生效规则取偏移即可。
+//! 本地时区偏移（DESIGN.md：`SystemClock` 需要应用层注入本地 UTC 偏移 provider）。
+//! Rust std 无时区数据库；`now()` 每次经本函数现查 `GetTimeZoneInformation`，
+//! 夏令时切换或手工改时区后策略触发即时跟随（评审 S2）。
 
 use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 

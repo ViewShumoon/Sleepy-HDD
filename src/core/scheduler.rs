@@ -172,17 +172,27 @@ impl<T: Clock + ?Sized> Clock for Arc<T> {
     }
 }
 
-/// 系统时钟（std）：本地时间 = UNIX 秒 + 固定时区偏移。
-/// Rust std 无时区数据库；本地偏移由应用层（Win32 `GetTimeZoneInformation`）注入，
-/// 目标环境中国大陆（UTC+8）无夏令时，固定偏移即可精确表达本地历。
+/// 系统时钟（std）：本地时间 = UNIX 秒 + 本地 UTC 偏移。
+/// Rust std 无时区数据库：偏移由应用层经 provider 注入（Win32 `GetTimeZoneInformation`），
+/// 且**每次 `now()` 都重新查询**——夏令时切换或运行中改时区后触发时刻即时跟随，
+/// 无需重启（评审 S2；DESIGN.md §2.6 本地时间触发）。provider 为纯闭包缝隙，
+/// core 不引用 Win32 类型。
 pub struct SystemClock {
-    local_offset_seconds: i64,
+    offset_provider: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl SystemClock {
-    pub const fn new(local_offset_seconds: i64) -> Self {
+    /// 固定偏移（测试与无时区查询环境用；真机应使用 [`SystemClock::with_offset_provider`]）。
+    pub fn new(local_offset_seconds: i64) -> Self {
+        Self::with_offset_provider(move || local_offset_seconds)
+    }
+
+    /// 每次 `now()` 调用 `offset_provider` 取当前本地 UTC 偏移秒数。
+    pub fn with_offset_provider(
+        offset_provider: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            local_offset_seconds,
+            offset_provider: Arc::new(offset_provider),
         }
     }
 
@@ -198,7 +208,7 @@ impl Clock for SystemClock {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs() as i64)
             .unwrap_or(0);
-        Self::local_from_unix(unix_seconds, self.local_offset_seconds)
+        Self::local_from_unix(unix_seconds, (self.offset_provider)())
     }
 }
 
@@ -771,6 +781,35 @@ mod tests {
         let now = SystemClock::new(0).now();
         let epoch_2020 = LocalDateTime::from_civil(2020, 1, 1, 0, 0, 0).unwrap();
         assert!(epoch_2020.seconds_until(now).is_some());
+    }
+
+    #[test]
+    fn system_clock_queries_offset_provider_on_every_now() {
+        // 评审 S2：偏移不得在构造时一次性采样——夏令时切换 / 运行中改时区后，
+        // 下一次 now() 必须重新查询并立即反映新本地偏移。
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clock = SystemClock::with_offset_provider({
+            let (offset, queries) = (Arc::clone(&offset), Arc::clone(&queries));
+            move || {
+                queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                offset.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        });
+
+        let before = clock.now();
+        offset.store(8 * 3600, std::sync::atomic::Ordering::Relaxed);
+        let after = clock.now();
+
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "每次 now() 都必须重新调用偏移 provider（固定偏移采样实现会停在此）"
+        );
+        assert_ne!(
+            before, after,
+            "provider 偏移 +8h 后，now() 的本地时间必须随之变化"
+        );
     }
 
     #[test]
