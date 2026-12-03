@@ -1,12 +1,12 @@
 # Sleepy HDD 设计文档
 
-手动控制内置机械硬盘休眠/离线的 Windows 工具，revoSleep 的现代化替代。技术栈：.NET 10 + WinUI 3（unpackaged），仅支持 Windows 11。术语见 [GLOSSARY.md](./GLOSSARY.md)，关键决策见 [docs/adr/](./docs/adr/)。
+手动控制内置机械硬盘休眠/离线的 Windows 工具，revoSleep 的现代化替代。技术栈：Rust + Slint（`renderer-software` + 内置 `SystemTrayIcon`，真·原生单文件免安装 exe），支持 Windows 10 (1903+) 与 Windows 11（x64）。术语见 [GLOSSARY.md](./GLOSSARY.md)，关键决策见 [docs/adr/](./docs/adr/)。
 
 ## 1. 范围
 
 **做**：受管磁盘（内置固定 HDD，`SeekPenalty=1` 且总线为 ATA/SATA/SCSI）的手动休眠、离线、唤醒；保护模式（休眠期间拒绝访问、磁盘保持沉睡）；定时策略（指定时间把指定盘转入指定状态）；开机自启（可选，默认关）。
 
-**不做（v1 明确排除）**：USB 移动硬盘、NVMe/SSD、系统盘；闲置超时自动休眠；访问即自动唤醒；温度/SMART 监控；记录"哪个进程试图访问"（仅报告"谁阻止了休眠"）；非提权 UI + 提权服务的两进程架构；Win10 支持。
+**不做（v1 明确排除）**：USB 移动硬盘、NVMe/SSD、系统盘；闲置超时自动休眠；访问即自动唤醒；温度/SMART 监控；记录"哪个进程试图访问"（仅报告"谁阻止了休眠"）；非提权 UI + 提权服务的两进程架构；运行期热插拔自动监听（ADR-0008）。
 
 ## 2. 核心功能实现
 
@@ -16,7 +16,7 @@
 - `IOCTL_STORAGE_QUERY_PROPERTY`（`StorageDeviceProperty`）读 `BusType`、序列号、型号、容量；`IOCTL_STORAGE_GET_DEVICE_NUMBER` + 各卷 `IOCTL_STORAGE_GET_DEVICE_NUMBER` 建立 磁盘→卷 映射。
 - 判定受管磁盘：`SeekPenalty=1`（`IOCTL_ATA_PASS_THROUGH` 读 IDENTIFY DEVICE，或按 BusType+型号启发式）且非 USB（`BusTypeUsb` 排除）。
 - 判定受限：启动/系统卷所在盘、承载 pagefile 的盘（读 `HKLM\...\Memory Management` 的 `PagingFiles`）、动态盘/Storage Spaces 成员（`IOCTL_STORAGE_QUERY_PROPERTY` 的 `StorageAdapterProperty` + `GET_LENGTH_INFORMATION`/分区类型 `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`）、ATA pass-through 不可用的盘（打开 RW 句柄或试探 SMART 失败）。受限盘在 UI 可见、标注原因、无动作按钮。
-- 设备变化：监听 `WM_DEVICECHANGE`，增删磁盘卡片。
+- 设备变化：启动时执行一次全量枚举，不做 `WM_DEVICECHANGE` 热插拔广播监听；运行期如需更新列表，通过设置页手动"刷新磁盘列表"触发（ADR-0008）。
 
 ### 2.2 状态机
 
@@ -62,32 +62,33 @@
 - 退出（含托盘"退出"）：把本软件置为休眠/离线的盘全部唤醒，再退出。
 - 崩溃：下次启动由启动恢复兜底。
 
-### 2.8 运行时与权限
+### 2.8 运行时、通知与权限
 
 - 应用清单 `requireAdministrator`（ADR-0003）。
-- 启动时 bootstrapper 检测 Windows App Runtime，缺失则引导安装（ADR-0004）。
-- 开机自启：注册任务计划程序任务（登录触发 + 最高权限），软件内开关负责注册/注销（Q15-A）。
+- 原生单文件（Rust + Slint `renderer-software` + `software-renderer-systemfonts`），零外部运行时、不向临时目录释放 DLL（ADR-0007）。
+- 单实例：`CreateMutexW` 命名互斥锁判重 + 命名管道向已有实例发送唤醒主窗口指令。
+- 系统通知：经 `winrt-toast-reborn` 调用 Windows 原生 WinRT Toast（启动时注册 `HKCU\SOFTWARE\Classes\AppUserModelId\SleepyHdd` 显示名及可选图标），提权环境下若 Toast Broker 调用失败则降级为 `Shell_NotifyIconW` 托盘气泡。
+- 开机自启：注册任务计划程序任务（登录触发 + 最高权限），软件内开关负责注册/注销（任务名 `"Sleepy HDD 开机自动启动"`）。
 
 ## 3. 架构分层
 
 ```
-SleepyHdd.sln
-├─ src/SleepyHdd.App/        WinUI 3 应用（unpackaged）
-│   Views/  ViewModels/  (CommunityToolkit.Mvvm)
-│   TrayIcon (H.NotifyIcon.WinUI)  单实例 (AppInstance)
-├─ src/SleepyHdd.Core/       无 UI 依赖，可单测
-│   DiskInventory   枚举/识别/设备变化（2.1）
-│   DiskStateMachine  转换编排、按盘串行、跨盘并行（2.2–2.5）
-│   Scheduler       定时策略（2.6）
-│   Lifecycle       启动恢复/退出唤醒（2.7）
-│   Store           settings.json + state.json（%LOCALAPPDATA%\SleepyHdd）
-└─ src/SleepyHdd.Native/     全部 P/Invoke 与 IOCTL 结构体
-    AtaPassThrough / VolumeOps / DiskAttributes / StorageQuery / RestartManager
+Cargo.toml (Rust 单文件工程，x86_64-pc-windows-msvc)
+├─ ui/                   Slint 声明式界面（Fluent 主题，MainWindow + SystemTrayIcon）
+├─ src/app/              应用入口、UI 状态绑定、单实例与事件循环保活
+├─ src/core/             无 Win32 依赖，可 `cargo test` 单测
+│   inventory            枚举分类逻辑（2.1）
+│   state_machine        转换编排、按盘串行、跨盘并行（2.2–2.5）
+│   scheduler            定时策略（2.6）
+│   lifecycle            启动恢复/退出唤醒（2.7）
+│   store                settings.json + state.json（%LOCALAPPDATA%\SleepyHdd）
+└─ src/win32/            全部 Win32 API 与 IOCTL 结构体（windows-sys / windows）
+    ata_pass_through / volume_ops / disk_attributes / storage_query / restart_manager / toast / autostart
 ```
 
-- 依赖方向：App → Core → Native。Core 不引用 Windows.UI/WinUI 类型，UI 通过事件/快照订阅状态。
-- Native 层是唯一允许出现 unsafe 与 DeviceIoControl 的地方，便于审计。
-- 目标框架 `net8.0-windows10.0.22621.0`；`PlatformsTargetFramework` 限定 x64。
+- 依赖方向：ui/app → core → win32（通过 trait 抽象）。`core` 不引用任何 Win32/Slint 类型。
+- `win32` 模块是唯一允许出现 `unsafe` 与 `DeviceIoControl` 的地方，便于审计。
+- 目标平台：`x86_64-pc-windows-msvc`，支持 Windows 10 (1903+) 与 Windows 11。
 
 ## 4. 界面规格
 
@@ -111,17 +112,19 @@ SleepyHdd.sln
 - 返回：左上角返回箭头（标题左侧）退出设置页。
 - 定时策略：列表 + 新增对话框（磁盘、时间、星期、目标状态）。
 - 开机自动启动：开关（注册/注销任务计划）。
+- 刷新磁盘列表：手动刷新按钮，重新枚举受管磁盘（ADR-0008）。
 - 关于。
 
 ### 4.3 托盘
 
+- 实现：基于 Slint 内置 `SystemTrayIcon` 与响应式 `Menu`；主窗口关闭默认隐藏（`HideWindow`），依赖可见 `SystemTrayIcon` 保活事件循环。
 - 图标状态：任一磁盘休眠/离线时显示"睡眠"变体图标。
 - 菜单：打开主窗口；每盘快捷切换（在线↔默认动作，休眠/离线→唤醒）；全部休眠(或全部离线)/全部唤醒；退出。
-- 通知：定时触发结果、锁定失败+占用进程列表、磁盘插拔、运行时缺失引导。
+- 通知：定时触发结果、锁定失败+占用进程列表（经原生 WinRT Toast 展示，异常时降级托盘气泡）。
 
 ## 5. 风险与验证
 
 - Intel RST/RAID 模式下 pass-through 可能失败：枚举阶段试探，失败即标受限。
 - STANDBY IMMEDIATE 不等待停转完成，UI 状态以"软件视角"为准；IDENTIFY 的 powermode 位可轮询确认（可选）。
 - 解锁后卷重新挂载时机由系统决定，唤醒后短暂访问延迟属预期。
-- 测试策略：Core/Native 用虚拟环境不可行（真 IOCTL），v1 以"真机手测清单"覆盖；DiskInventory 的分类逻辑与 Scheduler 时间计算做可注入的单元测试。
+- 测试策略：`core`/`win32` 的真 IOCTL 无法靠虚拟环境模拟，仍以"真机手测清单"覆盖；`core::inventory` 的分类逻辑、`core::state_machine` 与 `core::scheduler` 时间计算做可注入的单元测试（`cargo test`）。

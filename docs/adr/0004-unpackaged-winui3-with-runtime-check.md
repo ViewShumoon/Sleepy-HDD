@@ -1,3 +1,5 @@
+Status: superseded by [ADR-0007](./0007-rust-slint-single-binary.md)
+
 # 免安装（unpackaged）WinUI 3 发布，而非 MSIX
 
 用户要求免安装 exe。WinUI 3 unpackaged 应用仍依赖一次性安装的 Windows App Runtime，故启动时检测运行时（bootstrapper API），缺失则引导安装后继续。被否决的替代：MSIX——依赖声明体验最好，但本质是"安装"。
