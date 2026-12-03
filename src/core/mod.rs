@@ -1,22 +1,18 @@
 pub mod byte_format;
 pub mod devices;
 pub mod inventory;
+pub mod state_machine;
 pub mod store;
 
 pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
 pub use inventory::{DiskInventory, ManagedDisk, ManagedVolume, RestrictedReason};
+pub use state_machine::{
+    DiskActionMapping, DiskOperationOutcome, DiskOperationResult, DiskState, DiskStateMachine,
+};
 pub use store::{
     AppSettings, DayOfWeekMask, DefaultAction, DiskSchedule, FileSettingsStore, FileStateStore,
     ScheduleTargetState, ScheduleTime, SettingsStore, StateStore, default_data_dir,
 };
-
-/// 可操作磁盘的软件视角状态（GLOSSARY.md；受限为展示态，不在此枚举内）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DiskState {
-    Online,
-    Sleeping,
-    Offline,
-}
 
 /// 平台能力边界 trait（DESIGN.md §3：`ui/app -> core -> win32` 通过 trait 抽象解耦）。
 pub trait PlatformProbe {
