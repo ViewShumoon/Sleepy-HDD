@@ -3,8 +3,10 @@ pub mod devices;
 pub mod inventory;
 pub mod state_machine;
 pub mod store;
+pub mod tray;
 
 pub use devices::{DiskBusType, DiskDescriptor, DiskDeviceOps, VolumeDescriptor};
+pub use tray::{TrayDiskEntry, TrayIconVariant, TrayMenuItemModel, TrayMenuBuilder};
 pub use inventory::{DiskInventory, ManagedDisk, ManagedVolume, RestrictedReason};
 pub use state_machine::{
     DiskActionMapping, DiskOperationOutcome, DiskOperationResult, DiskState, DiskStateMachine,
