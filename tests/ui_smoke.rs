@@ -531,10 +531,39 @@ fn empty_state_when_no_managed_disks() {
         h.window.get_empty_state_text().as_str(),
         "未发现受管的机械硬盘"
     );
-    // 顶栏全局按钮在无盘时禁用
+    // 评审 S5 / DESIGN §4.1：无盘不禁用全局按钮（仅全局操作进行中禁用）
     assert_eq!(
         find_button(&h.window, "全部休眠").accessible_enabled(),
-        Some(false)
+        Some(true)
+    );
+    assert_eq!(
+        find_button(&h.window, "全部唤醒").accessible_enabled(),
+        Some(true)
+    );
+}
+
+#[test]
+fn nav_buttons_carry_legacy_tooltips_and_36x36_size() {
+    // 评审 S3 / legacy §3.2：返回箭头 tooltip「返回」、设置齿轮 tooltip「设置」，
+    // 均为 36×36 图标按钮。Tooltip 元素本体需悬停计时器（无法无头断言弹出），
+    // 这里以同一文案的 accessible-description 作为可测镜像 + 尺寸断言。
+    let h = harness();
+
+    let gear = find_button(&h.window, "⚙");
+    assert_eq!(gear.accessible_description().as_deref(), Some("设置"));
+    let gear_size = gear.size();
+    assert!(
+        (gear_size.width - 36.0).abs() < 0.01 && (gear_size.height - 36.0).abs() < 0.01,
+        "设置按钮应为 36×36：{gear_size:?}"
+    );
+
+    click(&h.window, "⚙");
+    let back = find_button(&h.window, "←");
+    assert_eq!(back.accessible_description().as_deref(), Some("返回"));
+    let back_size = back.size();
+    assert!(
+        (back_size.width - 36.0).abs() < 0.01 && (back_size.height - 36.0).abs() < 0.01,
+        "返回按钮应为 36×36：{back_size:?}"
     );
 }
 
