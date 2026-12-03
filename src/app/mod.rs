@@ -9,7 +9,6 @@ pub mod dialog;
 pub mod view_model;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use slint::{CloseRequestResponse, ComponentHandle};
 
@@ -109,7 +108,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        exit_timeout: Duration::from_secs(10),
     });
     controller.connect(&window, &tray);
 

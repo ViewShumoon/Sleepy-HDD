@@ -416,7 +416,6 @@ impl Harness {
             slot: UiSlot::new(),
             exe_path: r"C:\Apps\SleepyHDD.exe".to_string(),
             app_version: "test".to_string(),
-            exit_timeout: Duration::from_secs(5),
         });
         controller.connect(&window, &tray);
 
@@ -473,6 +472,18 @@ fn harness_with(disks: Vec<DiskDescriptor>, volumes: Vec<VolumeDescriptor>) -> H
 
 fn cards(window: &MainWindow) -> Vec<DiskCard> {
     window.get_disk_cards().iter().collect()
+}
+
+/// 轮询等待条件成立（用于跨线程异步退出路径；超时即断言失败）。
+fn wait_until(condition: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    condition()
 }
 
 fn find_button(window: &MainWindow, label: &str) -> ElementHandle {
@@ -993,34 +1004,43 @@ fn tray_placeholder_disk_items_and_quit_wakes_recorded_disks() {
     assert_eq!(h2.controller.disk_state("SN0"), DiskState::Sleeping);
     assert_eq!(h2.tray.get_icon_variant(), view_model::TRAY_ICON_SLEEPING);
 
-    // 托盘“退出”（DESIGN §4.3 唯一退出路径）：wake_all_for_exit + quit_event_loop
+    // 托盘“退出”（DESIGN §4.3 唯一退出路径）：唤醒完成后 quit（评审 S4：异步执行）
     h2.ops.calls.lock().unwrap().clear();
     h2.tray.invoke_quit_requested();
+    assert!(
+        wait_until(|| h2.main.quit_requested.load(Ordering::Relaxed), Duration::from_secs(5)),
+        "退出前应先完成 wake_all_for_exit 再 quit"
+    );
     let calls = h2.ops.calls();
     assert!(
         calls.iter().any(|call| call.starts_with("unlock:")),
         "退出前应唤醒在案盘：{calls:?}"
     );
     assert!(h2.state.entries().is_empty(), "唤醒后清空状态文件");
-    assert!(h2.main.quit_requested.load(Ordering::Relaxed));
 }
 
 #[test]
-fn exit_wake_is_timeout_guarded_and_never_hangs() {
+fn exit_wakes_recorded_disks_to_completion_before_quitting() {
+    // 评审 S4 / DESIGN §2.7：托盘“退出”必须把在案盘全部唤醒**完成后**再退出，
+    // 不设超时放弃（单设备操作本身有界：锁卷 3s 重试 / diskpart 30s）。
     let h = harness();
-    // 制造一条离线在案记录，且清离线属性耗时 400ms；退出超时仅 50ms。
     h.state.seed("SN0", DiskState::Offline);
     *h.ops.clear_offline_delay.lock().unwrap() = Some(Duration::from_millis(400));
-    h.controller.set_exit_timeout(Duration::from_millis(50));
 
-    let started = std::time::Instant::now();
     h.controller.request_exit();
-    let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(350),
-        "退出等待必须被超时守卫限制：{elapsed:?}"
+        !h.main.quit_requested.load(Ordering::Relaxed),
+        "唤醒未完成前不得退出事件循环"
     );
-    assert!(h.main.quit_requested.load(Ordering::Relaxed));
+
+    assert!(
+        wait_until(|| h.main.quit_requested.load(Ordering::Relaxed), Duration::from_secs(5)),
+        "wake_all_for_exit 跑完后必须 quit"
+    );
+    assert!(h.state.entries().is_empty(), "退出唤醒后清空状态文件");
+    let calls = h.ops.calls();
+    assert!(calls.iter().any(|call| call.starts_with("clear-offline:0")));
+    assert!(calls.iter().any(|call| call.starts_with("unlock:")));
 }
 
 #[test]

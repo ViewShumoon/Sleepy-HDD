@@ -7,10 +7,8 @@
 //!   由 UI 侧先行拦截重复提交。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use slint::{ComponentHandle, Model, SharedString, Weak};
 
@@ -166,8 +164,6 @@ pub struct AppDependencies {
     pub slot: Arc<UiSlot>,
     pub exe_path: String,
     pub app_version: String,
-    /// 退出前 `wake_all_for_exit` 的最长等待；超时放弃等待、照常退出（绝不卡死退出）。
-    pub exit_timeout: Duration,
 }
 
 /// 界面绑定的运行期状态。
@@ -210,7 +206,6 @@ pub struct AppController {
     icons: Arc<dyn TrayIcons>,
     slot: Arc<UiSlot>,
     app_version: String,
-    exit_timeout_ms: AtomicU64,
     icons_pushed: AtomicBool,
     state: Mutex<RuntimeState>,
 }
@@ -250,7 +245,6 @@ impl AppController {
             icons: deps.icons,
             slot: deps.slot,
             app_version: deps.app_version,
-            exit_timeout_ms: AtomicU64::new(deps.exit_timeout.as_millis() as u64),
             icons_pushed: AtomicBool::new(false),
             state: Mutex::new(RuntimeState::default()),
         });
@@ -377,16 +371,6 @@ impl AppController {
 
     pub fn disk_state(&self, serial: &str) -> DiskState {
         self.machine.state_of(serial)
-    }
-
-    /// 调整退出前唤醒等待上限（测试用于快速验证超时守卫）。
-    pub fn set_exit_timeout(&self, timeout: Duration) {
-        self.exit_timeout_ms
-            .store(timeout.as_millis() as u64, Ordering::Relaxed);
-    }
-
-    fn exit_timeout(&self) -> Duration {
-        Duration::from_millis(self.exit_timeout_ms.load(Ordering::Relaxed))
     }
 
     // -- 操作分发 -------------------------------------------------------------
@@ -646,22 +630,27 @@ impl AppController {
 
     // -- 退出 -----------------------------------------------------------------
 
-    /// 托盘“退出”：先 `wake_all_for_exit`（带超时守卫，绝不阻塞退出），再退事件循环。
+    /// 托盘“退出”（DESIGN.md §2.7 / 评审 S4）：先把在案盘 `wake_all_for_exit`
+    /// 跑完再 `quit_event_loop`，不设超时放弃——单个设备操作自身有界
+    /// （锁卷内部约 3 秒重试、diskpart 回退 30 秒超时），整体必然结束。
+    /// 唤醒在后台线程执行（回调立即返回，UI 不冻结；主窗口随事件循环退出关闭）。
+    /// `slint::quit_event_loop` 线程安全，由唤醒线程收尾投递。
     pub fn request_exit(&self) {
         let disks = self.snapshot();
         let lifecycle = Arc::clone(&self.lifecycle);
-        let (sender, receiver) = mpsc::channel();
-        if std::thread::Builder::new()
+        let main = Arc::clone(&self.main);
+        let spawned = std::thread::Builder::new()
             .name("sleepy-hdd-exit-wake".to_string())
             .spawn(move || {
                 lifecycle.wake_all_for_exit(&disks);
-                let _ = sender.send(());
+                main.quit();
             })
-            .is_ok()
-        {
-            let _ = receiver.recv_timeout(self.exit_timeout());
+            .is_ok();
+        if !spawned {
+            // 线程创建失败：就地执行完唤醒再退出——同样绝不放弃唤醒义务。
+            self.lifecycle.wake_all_for_exit(&self.snapshot());
+            self.main.quit();
         }
-        self.main.quit();
     }
 
     // -- UI 装配 --------------------------------------------------------------
