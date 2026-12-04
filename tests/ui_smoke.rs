@@ -23,7 +23,7 @@ use sleepy_hdd::core::{
 };
 use sleepy_hdd::core::testing::FakeDiskOps;
 use sleepy_hdd::ui::{AppTray, DiskCard, MainWindow};
-use slint::{Model, SharedString};
+use slint::{ComponentHandle, Model, SharedString};
 
 // ---------------------------------------------------------------------------
 // fakes
@@ -393,6 +393,197 @@ fn find_button(window: &MainWindow, label: &str) -> ElementHandle {
 
 fn click(window: &MainWindow, label: &str) {
     find_button(window, label).invoke_accessible_default_action();
+}
+
+// ---------------------------------------------------------------------------
+// 主窗口：布局随窗口拉长的回归
+// ---------------------------------------------------------------------------
+
+/// 回归：齿轮按钮必须真的渲染出 ⚙ 字形（软件渲染器系统字体回退缺 U+2699 时按钮空白）。
+#[test]
+fn gear_button_glyph_renders() {
+    // 本测试线程独立初始化带软件渲染器的测试后端（字体行为与真实应用一致）。
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .expect("init software renderer testing backend");
+
+    let window = MainWindow::new().expect("create MainWindow");
+    window.window().set_size(slint::LogicalSize::new(800., 600.));
+
+    let dark_pixels = |snap: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+                       x0: usize,
+                       y0: usize,
+                       x1: usize,
+                       y1: usize|
+    -> usize {
+        // 诊断探针：区域内亮度低于阈值的像素数（浅色主题下深色字形）。
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                snap.as_slice().as_ptr() as *const u8,
+                snap.as_slice().len() * 4,
+            )
+        };
+        let w = snap.width() as usize;
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let i = (y * w + x) * 4;
+                (bytes[i] as u32 + bytes[i + 1] as u32 + bytes[i + 2] as u32) / 3 < 100
+            })
+            .count()
+    };
+
+    // 齿轮按钮内部（Rectangle 36×36，内缩避开边框）
+    let gear = ElementHandle::find_by_accessible_label(&window, "⚙")
+        .next()
+        .expect("gear button");
+    let gp = gear.absolute_position();
+    let gs = gear.size();
+    let snap = window.window().take_snapshot().expect("snapshot");
+    let gear_dark = dark_pixels(
+        &snap,
+        (gp.x + gs.width * 0.2) as usize,
+        (gp.y + gs.height * 0.2) as usize,
+        (gp.x + gs.width * 0.8) as usize,
+        (gp.y + gs.height * 0.8) as usize,
+    );
+    // 暗色像素包围盒（判断图标在按钮内的居中偏移）
+    let dark_bbox = |snap: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+                     x0: usize,
+                     y0: usize,
+                     x1: usize,
+                     y1: usize|
+    -> Option<(usize, usize, usize, usize)> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                snap.as_slice().as_ptr() as *const u8,
+                snap.as_slice().len() * 4,
+            )
+        };
+        let w = snap.width() as usize;
+        let (mut min_x, mut min_y) = (usize::MAX, usize::MAX);
+        let (mut max_x, mut max_y) = (0usize, 0usize);
+        let mut found = false;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4;
+                if (bytes[i] as u32 + bytes[i + 1] as u32 + bytes[i + 2] as u32) / 3 < 100 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        found.then_some((min_x, min_y, max_x, max_y))
+    };
+    let bbox = dark_bbox(&snap, gp.x as usize, gp.y as usize, (gp.x + gs.width) as usize, (gp.y + gs.height) as usize)
+        .expect("gear icon pixels");
+    let cx = (bbox.0 + bbox.2) as f32 / 2.0;
+    let cy = (bbox.1 + bbox.3) as f32 / 2.0;
+    let dx = cx - (gp.x + gs.width / 2.0);
+    let dy = cy - (gp.y + gs.height / 2.0);
+    assert!(
+        dx.abs() < 1.5 && dy.abs() < 1.5,
+        "齿轮图标未居中：偏移=({dx},{dy}) bbox={bbox:?}"
+    );
+
+    // 阳性对照：设置页返回按钮「←」用同一探针应能检出字形
+    window.set_show_settings(true);
+    let snap2 = window.window().take_snapshot().expect("snapshot2");
+    let back = ElementHandle::find_by_accessible_label(&window, "←")
+        .next()
+        .expect("back button");
+    let bp = back.absolute_position();
+    let bs = back.size();
+    let back_dark = dark_pixels(
+        &snap2,
+        (bp.x + bs.width * 0.2) as usize,
+        (bp.y + bs.height * 0.2) as usize,
+        (bp.x + bs.width * 0.8) as usize,
+        (bp.y + bs.height * 0.8) as usize,
+    );
+    // 返回图标同样须居中
+    let bb = dark_bbox(
+        &snap2,
+        bp.x as usize,
+        bp.y as usize,
+        (bp.x + bs.width) as usize,
+        (bp.y + bs.height) as usize,
+    )
+    .expect("back icon pixels");
+    let bdx = (bb.0 + bb.2) as f32 / 2.0 - (bp.x + bs.width / 2.0);
+    let bdy = (bb.1 + bb.3) as f32 / 2.0 - (bp.y + bs.height / 2.0);
+    assert!(
+        bdx.abs() < 1.5 && bdy.abs() < 1.5,
+        "返回图标未居中：偏移=({bdx},{bdy}) bbox={bb:?}"
+    );
+    assert!(
+        back_dark > 3,
+        "对照失效：返回按钮「←」也未检出字形（back_dark={back_dark}），探针不可信"
+    );
+    assert!(gear_dark > 10, "齿轮图标未渲染：gear_dark={gear_dark}");
+}
+
+/// 回归：窗口竖向拉长后，卡片按钮/全局按钮行/设置页间距不得跟着拉长。
+#[test]
+fn window_growth_does_not_stretch_fixed_rows() {
+    let h = harness();
+    let win = h.window.window();
+
+    // --- 磁盘页（有盘）：卡片动作按钮高度 ---
+    win.set_size(slint::LogicalSize::new(800., 600.));
+    let card_btn = ElementHandle::find_by_accessible_label(&h.window, "休眠")
+        .next()
+        .expect("card action button");
+    let card_btn_h_small = card_btn.size().height;
+    win.set_size(slint::LogicalSize::new(800., 1200.));
+    let card_btn_h_large = card_btn.size().height;
+    assert!(
+        (card_btn_h_large - card_btn_h_small).abs() < 1.0,
+        "卡片动作按钮被拉长 {card_btn_h_small:?} → {card_btn_h_large:?}"
+    );
+
+    // --- 磁盘页（空态）：全局按钮行 + 齿轮纵向位置 ---
+    let e = harness_with(vec![], vec![]);
+    let ewin = e.window.window();
+    ewin.set_size(slint::LogicalSize::new(800., 600.));
+    let sleep_all = find_button(&e.window, "全部休眠");
+    let gear = find_button(&e.window, "⚙");
+    let btn_h_small = sleep_all.size().height;
+    let gear_y_small = gear.absolute_position().y;
+    ewin.set_size(slint::LogicalSize::new(800., 1200.));
+    let btn_h_large = sleep_all.size().height;
+    let gear_y_large = gear.absolute_position().y;
+    assert!(
+        (btn_h_large - btn_h_small).abs() < 1.0,
+        "空态全局按钮随行高被拉长 {btn_h_small:?} → {btn_h_large:?}"
+    );
+    assert!(
+        (gear_y_large - gear_y_small).abs() < 1.0,
+        "齿轮按钮纵向漂移 y {gear_y_small:?} → {gear_y_large:?}"
+    );
+
+    // --- 设置页：区块间距不得随窗口拉长 ---
+    h.window.set_show_settings(true);
+    win.set_size(slint::LogicalSize::new(800., 600.));
+    let add = find_button(&h.window, "新增策略");
+    let refresh = find_button(&h.window, "刷新磁盘列表");
+    let gap_small = refresh.absolute_position().y - add.absolute_position().y;
+
+    win.set_size(slint::LogicalSize::new(800., 1200.));
+    let gap_large = refresh.absolute_position().y - add.absolute_position().y;
+
+    assert!(
+        (gap_large - gap_small).abs() < 1.0,
+        "设置页控件间距被拉长 {gap_small:?} → {gap_large:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

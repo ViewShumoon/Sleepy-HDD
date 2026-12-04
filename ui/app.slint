@@ -131,11 +131,23 @@ export component MainWindow inherits Window {
                 height: 36px;
 
                 Button {
-                    text: "←";
+                    // 改用 Fluent 箭头 SVG（覆盖层精确居中）；
+                    // accessible-label 保持「←」以兼容可访问性与测试。
+                    text: "";
+                    accessible-label: "←";
                     width: 36px;
                     height: 36px;
                     accessible-description: "返回";
                     clicked => { root.show-settings = false; }
+                }
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 20px;
+                    height: 20px;
+                    source: @image-url("../assets/ic_fluent_arrow_left_24_filled.svg");
+                    colorize: Palette.control-foreground;
+                    accessible-role: none;
                 }
                 Tooltip { text: @markdown("返回"); }
             }
@@ -153,11 +165,25 @@ export component MainWindow inherits Window {
                 height: 36px;
 
                 Button {
-                    text: "⚙";
+                    // U+2699 不在主字体（Segoe UI）中，字体回退链不覆盖它，
+                    // 文本 ⚙ 在真实渲染下为空白；改用 Fluent 齿轮 SVG
+                    // （覆盖层精确居中，colorize 跟随前景色适配明暗主题），
+                    // accessible-label 保持原「⚙」文案以兼容可访问性与测试。
+                    text: "";
+                    accessible-label: "⚙";
                     width: 36px;
                     height: 36px;
                     accessible-description: "设置";
                     clicked => { root.show-settings = true; }
+                }
+                Image {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 20px;
+                    height: 20px;
+                    source: @image-url("../assets/ic_fluent_settings_24_filled.svg");
+                    colorize: Palette.control-foreground;
+                    accessible-role: none;
                 }
                 Tooltip { text: @markdown("设置"); }
             }
@@ -188,6 +214,9 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     x: 0;
                     width: parent.width;
+                    // 内容高度取自身最小值：Flickable 子元素默认填满视口，
+                    // 不绑定则多余空间会在卡片（stretch 0）间平分，卡片被竖向拉长。
+                    height: self.min-height;
                     spacing: 12px;
 
                     for card in root.disk-cards: Rectangle {
@@ -287,13 +316,21 @@ export component MainWindow inherits Window {
 
             if !root.has-disks: VerticalLayout {
                 alignment: center;
+                // 多余空间归空态布局：上方按钮行（stretch 0）不再被竖向撑开。
+                vertical-stretch: 1;
                 spacing: 12px;
 
-                Image {
-                    source: @image-url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIyNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOGU4ZThlIiBzdHJva2Utd2lkdGg9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSI1IiBmaWxsPSIjOGU4ZThlIi8+PC9zdmc+");
-                    width: 64px;
-                    height: 64px;
-                    horizontal-alignment: center;
+                // Image 有显式宽度，在 VerticalLayout 交叉轴默认左对齐，
+                // 需外层 HorizontalLayout 居中包裹。
+                HorizontalLayout {
+                    alignment: center;
+
+                    Image {
+                        source: @image-url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIyNyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjOGU4ZThlIiBzdHJva2Utd2lkdGg9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSI1IiBmaWxsPSIjOGU4ZThlIi8+PC9zdmc+");
+                        width: 64px;
+                        height: 64px;
+                        horizontal-alignment: center;
+                    }
                 }
                 Text {
                     text: root.empty-state-text;
@@ -310,6 +347,9 @@ export component MainWindow inherits Window {
                 x: 0;
                 y: 0;
                 width: min(520px, parent.width);
+                // 内容高度取自身最小值：Flickable 子元素默认填满视口，
+                // 不绑定则多余空间会在各区块（stretch 0）间平分，间距被竖向拉长。
+                height: self.min-height;
                 spacing: 20px;
 
                 // 默认动作

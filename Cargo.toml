@@ -58,7 +58,7 @@ slint-build = "1.19.1"
 embed-manifest = "1.5.1"
 
 [dev-dependencies]
-i-slint-backend-testing = "1.19.1"
+i-slint-backend-testing = { version = "1.19.1", features = ["renderer-software"] }
 # 自依赖技巧（评审 N5）：集成测试需要 core 的共享替身模块，经 test-support
 # feature 打开；dev-dependencies 不影响发布产物，普通 build/bench 仍不含该模块。
 sleepy-hdd = { path = ".", features = ["test-support"] }
