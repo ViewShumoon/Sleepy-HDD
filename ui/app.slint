@@ -24,7 +24,6 @@ export struct VolumeRow {
 export struct DiskCard {
     disk-number: int,
     title: string,         // 型号，空则 "磁盘 #N"
-    capacity: string,      // "931 GB" / "容量未知"
     volumes: [VolumeRow],
     badge-kind: int,       // 0=在线 1=休眠 2=离线 3=受限
     badge-text: string,    // "在线" / "休眠" / "离线" / "受限 · {主因}"
@@ -213,6 +212,9 @@ export component MainWindow inherits Window {
             if root.has-disks: ScrollView {
                 VerticalLayout {
                     x: 0;
+                    // 固定贴顶：Flickable 内容不是布局子元素，未显式设 y 时 Slint 会按
+                    // (视口高 - 自身高) / 2 垂直居中，单盘时卡片便落在页面中间。
+                    y: 0;
                     width: parent.width;
                     // 内容高度取自身最小值：Flickable 子元素默认填满视口，
                     // 不绑定则多余空间会在卡片（stretch 0）间平分，卡片被竖向拉长。
@@ -233,81 +235,92 @@ export component MainWindow inherits Window {
                             height: parent.height - 32px;
                             spacing: 6px;
 
+                            // 主体：左列（各卷 name/usage + 型号）与右列（右上状态、右下动作）
                             HorizontalLayout {
-                                spacing: 8px;
+                                spacing: 12px;
+                                vertical-stretch: 1;
 
-                                Text {
-                                    text: card.title;
-                                    font-size: 16px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
+                                // 左列：所有卷在同一行横向排布，每个卷内 name、usage 竖排；型号在卷下方
+                                VerticalLayout {
+                                    spacing: 4px;
                                     horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
 
-                                badge := Rectangle {
-                                    border-radius: 4px;
-                                    background: root.badgeBackground(card.badge-kind);
-                                    width: badge-text.preferred-width + 16px;
-                                    height: 20px;
+                                    if card.volumes.length > 0: HorizontalLayout {
+                                        spacing: 16px;
 
-                                    badge-text := Text {
-                                        text: card.badge-text;
-                                        color: white;
+                                        for volume in card.volumes: VerticalLayout {
+                                            spacing: 2px;
+
+                                            Text {
+                                                text: volume.name;
+                                                font-size: 13px;
+                                            }
+                                            Text {
+                                                text: volume.usage;
+                                                font-size: 12px;
+                                                color: Palette.alternate-foreground;
+                                            }
+                                        }
+
+                                        // 卷列靠左，余宽只由占位吸收
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    Text {
+                                        text: card.title;
                                         font-size: 12px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                                        color: Palette.alternate-foreground;
+                                        overflow: elide;
                                     }
-                                    if card.badge-tooltip != "": Tooltip {
-                                        text: @markdown("\{card.badge-tooltip}");
+                                }
+
+                                // 右列：状态徽章在右上角，动作按钮在右下角
+                                VerticalLayout {
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        alignment: end;
+
+                                        Rectangle {
+                                            border-radius: 4px;
+                                            background: root.badgeBackground(card.badge-kind);
+                                            width: badge-text.preferred-width + 16px;
+                                            height: 20px;
+
+                                            badge-text := Text {
+                                                text: card.badge-text;
+                                                color: white;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            if card.badge-tooltip != "": Tooltip {
+                                                text: @markdown("\{card.badge-tooltip}");
+                                            }
+                                        }
+                                    }
+
+                                    // 把按钮推到卡片底部
+                                    Rectangle { vertical-stretch: 1; }
+
+                                    if card.has-action: HorizontalLayout {
+                                        alignment: end;
+
+                                        Button {
+                                            text: card.action-label;
+                                            enabled: card.action-enabled;
+                                            clicked => { root.disk-action-requested(card.disk-number); }
+                                        }
                                     }
                                 }
                             }
 
-                            Text {
-                                text: card.capacity;
+                            // 失败红字：整行跨左右两列
+                            if card.error-text != "": Text {
+                                text: card.error-text;
+                                color: #c62828;
                                 font-size: 12px;
-                                color: Palette.alternate-foreground;
-                            }
-
-                            for volume in card.volumes: HorizontalLayout {
-                                spacing: 8px;
-
-                                Text {
-                                    text: volume.name;
-                                    font-size: 13px;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: volume.usage;
-                                    font-size: 12px;
-                                    color: Palette.alternate-foreground;
-                                }
-                            }
-
-                            HorizontalLayout {
-                                spacing: 8px;
-
-                                Text {
-                                    visible: card.error-text != "";
-                                    text: card.error-text;
-                                    color: #c62828;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                    max-width: 360px;
-                                    horizontal-stretch: 1;
-                                    vertical-alignment: top;
-                                }
-
-                                Rectangle { horizontal-stretch: 1; visible: card.error-text == ""; }
-
-                                Button {
-                                    visible: card.has-action;
-                                    text: card.action-label;
-                                    enabled: card.action-enabled;
-                                    clicked => { root.disk-action-requested(card.disk-number); }
-                                }
+                                wrap: word-wrap;
                             }
                         }
                     }

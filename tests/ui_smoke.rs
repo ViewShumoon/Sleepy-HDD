@@ -601,7 +601,6 @@ fn startup_populates_cards_from_injected_snapshot() {
     assert_eq!(shown[0].title.as_str(), "ST1000DM010");
     assert_eq!(shown[0].badge_text.as_str(), "在线");
     assert_eq!(shown[0].badge_kind, view_model::BADGE_ONLINE);
-    assert_eq!(shown[0].capacity.as_str(), "932 GB");
     let volume_row = shown[0].volumes.iter().next().expect("volume row");
     assert_eq!(volume_row.name.as_str(), "D: Data");
     assert_eq!(volume_row.usage.as_str(), "已用 373 GB / 共 466 GB");

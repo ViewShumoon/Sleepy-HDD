@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use slint::{ModelRc, VecModel};
 
-use crate::core::byte_format::{format_bytes, format_usage};
+use crate::core::byte_format::format_usage;
 use crate::core::inventory::{ManagedDisk, ManagedVolume, RestrictedReason};
 use crate::core::notifications::NotificationMessages;
 use crate::core::state_machine::{DiskActionMapping, DiskOperationResult, DiskState};
@@ -95,7 +95,7 @@ pub fn format_error_line(result: &DiskOperationResult) -> String {
     NotificationMessages::failure_line(result)
 }
 
-/// 磁盘页卡片列表（每盘一张）：型号/容量/卷/徽章/单动作按钮/忙态/错误行。
+/// 磁盘页卡片列表（每盘一张）：卷/型号/徽章/单动作按钮/忙态/错误行。
 pub fn build_disk_cards(
     snapshot: &[ManagedDisk],
     states: &HashMap<String, DiskState>,
@@ -121,7 +121,6 @@ pub fn build_disk_cards(
             DiskCard {
                 disk_number: i32::try_from(disk.disk_number).unwrap_or(0),
                 title: disk_title(disk).into(),
-                capacity: format_bytes(disk.size_bytes).into(),
                 volumes: into_model(volume_rows(&disk.volumes)),
                 badge_kind,
                 badge_text: badge_text.into(),
@@ -366,7 +365,6 @@ mod tests {
         assert_eq!(a.action_label.as_str(), "休眠");
         assert!(a.has_action && a.action_enabled);
         assert_eq!(a.error_text.as_str(), "红字。");
-        assert_eq!(a.capacity.as_str(), "932 GB");
 
         let b = &cards[1];
         assert_eq!(b.badge_text.as_str(), "离线");
