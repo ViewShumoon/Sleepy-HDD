@@ -19,5 +19,13 @@ fn main() {
         let manifest = new_manifest("SleepyHdd")
             .requested_execution_level(ExecutionLevel::RequireAdministrator);
         embed_manifest(manifest).expect("unable to embed Windows application manifest");
+
+        // 文件图标由 app.rc 独立嵌入，与上面的清单互不干扰；
+        // required 语义：找不到 rc.exe 或编译失败时直接让构建失败，避免悄悄产出无图标 exe。
+        println!("cargo:rerun-if-changed=app.rc");
+        println!("cargo:rerun-if-changed=assets/app.ico");
+        embed_resource::compile("app.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("unable to embed Windows icon resource");
     }
 }
