@@ -1,0 +1,3 @@
+// 应用文件图标：资源管理器 / 桌面 / 开始菜单中 exe 本体显示的图标。
+// 注意与 ui/app.slint 的窗口图标（tray-normal.png）无关；ID 1 为 Windows 取首个图标组的惯例。
+1 ICON "assets/app.ico"
