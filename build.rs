@@ -13,13 +13,11 @@ fn main() {
         use embed_manifest::manifest::ExecutionLevel;
         use embed_manifest::{embed_manifest, new_manifest};
 
-        let level = if is_release || std::env::var_os("CARGO_FEATURE_ADMIN_MANIFEST").is_some() {
-            ExecutionLevel::RequireAdministrator
-        } else {
-            ExecutionLevel::AsInvoker
-        };
-
-        let manifest = new_manifest("SleepyHdd").requested_execution_level(level);
+        // ADR-0003：所有构建（含 Debug）都以管理员运行，直接双击即弹 UAC。
+        // 清单经 `rustc-link-arg-bins` 只作用于 bin 目标；bin 的单元测试壳也会继承，
+        // 故 Cargo.toml 中对该 bin 设了 `test = false`（详见其注释）。
+        let manifest = new_manifest("SleepyHdd")
+            .requested_execution_level(ExecutionLevel::RequireAdministrator);
         embed_manifest(manifest).expect("unable to embed Windows application manifest");
     }
 }

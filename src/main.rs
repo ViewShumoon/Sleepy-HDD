@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 #![deny(unsafe_code)]
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

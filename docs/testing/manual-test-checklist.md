@@ -115,7 +115,7 @@
 
 - 产物：`target\x86_64-pc-windows-msvc\release\SleepyHDD.exe` —— 单文件即全部发布物，无外部 `Assets\` 目录、无附带 DLL、无安装器。
 - Release profile 已内置 `opt-level = "s"`、`lto`、`codegen-units = 1`、`strip`、`panic = "abort"`；体积红线 ≤ 25–30 MB（ADR-0007）。
-- `build.rs` 仅在 Release（`PROFILE=release`）内嵌 `requireAdministrator` 清单；Debug 构建默认 `asInvoker`（可加 `--features admin-manifest` 强制内嵌），以不妨碍普通调试与 `cargo test`。
+- `build.rs` 对所有构建（含 Debug）内嵌 `requireAdministrator` 清单，且 `src/main.rs` 固定使用 `windows_subsystem = "windows"`：双击 exe 即弹 UAC 且无控制台窗口；`cargo run` 需在已提权的终端中执行（非提权终端会报 `os error 740`）。bin 的测试目标已关闭（`test = false`），`cargo test` 不受提权清单影响。
 - 分发前检查：`cargo test` 与 `cargo clippy --all-targets -- -D warnings` 全绿，再按下节做干净机器验证。
 
 ## 发布产物验证（干净机器全流程）

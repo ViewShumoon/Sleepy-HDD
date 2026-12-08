@@ -12,10 +12,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "SleepyHDD"
 path = "src/main.rs"
+# 入口自身无单测；关闭 bin 测试目标，避免 `cargo test` 执行继承了
+# requireAdministrator 清单的测试壳（CreateProcess 会报 os error 740）。
+test = false
 
 [features]
 default = []
-admin-manifest = []
 # 暴露 core 内共享测试替身（core::testing）给集成测试；release 构建不含。
 test-support = []
 
